@@ -12,6 +12,7 @@
 #include "fmgr.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -93,6 +94,8 @@ static bool waitset_dirty = true;
 static bool batch_mode_enabled = true;
 static bool pipeline_mode_enabled = true;
 static EchooIoPipeline *io_pipeline = NULL;
+static int64 last_stat_report_ms = 0;
+static bool stat_report_pending = false;
 
 #define ECHOO_MAX_SESSIONS 8
 #define ECHOO_FRAME_BYTES 65536
@@ -1609,7 +1612,7 @@ dispatch_batch_fallback(EchooBatchHost *host, int64 now)
 
     /* Single-operation abort (e.g. lock_timeout 55P03 or commit-fault hook):
      * avoid re-running the exact same failing transaction a second time. */
-    if (total_ops == 1)
+    if (total_ops == 1 && echoo_storage_batch_supported())
     {
         if (host->batch.settle_count == 1)
         {
@@ -1791,7 +1794,16 @@ execute_and_dispatch_batch(EchooBatchHost *host, int64 now)
     if (echoo_db_execute_batch(&host->batch))
         dispatch_batch_committed(host, now);
     else
+    {
+        if (!echoo_storage_batch_supported() && batch_mode_enabled)
+        {
+            /* Keep serving through the SQL functions; never write columns by
+             * position into a table layout this binary does not know. */
+            batch_mode_enabled = false;
+            ereport(WARNING, (errmsg("echoo_pgmq: native batch engine disabled; using SQL function path")));
+        }
         dispatch_batch_fallback(host, now);
+    }
 
     release_batch_refs_and_deferred(host);
     batch_host_reset(host);
@@ -3073,7 +3085,7 @@ pg_dispatch_batch_fallback(EchooPgBatchHost *host, EchooIoReplyChunk **replies, 
 
     /* Single-operation abort (e.g. 55P03 lock_timeout or commit-fault hook):
      * avoid re-running the exact same failing transaction a second time. */
-    if (total_ops == 1)
+    if (total_ops == 1 && batch_mode_enabled && echoo_storage_batch_supported())
     {
         if (host->batch.settle_count == 1)
         {
@@ -3397,10 +3409,20 @@ pg_run_pipeline_main(void)
             pg_batch_host.batch.settle_count > 0 ||
             pg_batch_host.batch.claim_req_count > 0)
         {
-            if (echoo_db_execute_batch(&pg_batch_host.batch))
+            if (batch_mode_enabled && echoo_db_execute_batch(&pg_batch_host.batch))
                 pg_dispatch_batch_committed(&pg_batch_host, replies, now_ms());
             else
+            {
+                if (!echoo_storage_batch_supported() && batch_mode_enabled)
+                {
+                    /* Keep serving through the SQL functions; never write columns by
+                     * position into a table layout this binary does not know. */
+                    batch_mode_enabled = false;
+                    ereport(WARNING, (errmsg("echoo_pgmq: native batch engine disabled; using SQL function path")));
+                }
                 pg_dispatch_batch_fallback(&pg_batch_host, replies, now_ms());
+            }
+            stat_report_pending = true;
         }
 
         /* 5. Immediately push all replies back to I/O threads before recycling. */
@@ -3430,8 +3452,30 @@ pg_run_pipeline_main(void)
         }
         pg_prune_closed_entities();
 
-        /* 7. Compute next wait timeout; arm race-free wakeup only when sleeping. */
-        timeout = pg_compute_wait_timeout(now_ms(), has_more_queued);
+        /* Background workers never reach the backend idle loop that flushes
+         * pending table statistics, so force a flush at most once per second
+         * outside a transaction. When idle with pending stats, bound the next
+         * wait so autovacuum still sees recent writes promptly. */
+        {
+            int64 stat_now = now_ms();
+            if (stat_now - last_stat_report_ms >= 1000)
+            {
+                pgstat_report_stat(true);
+                last_stat_report_ms = stat_now;
+                stat_report_pending = false;
+            }
+
+            /* 7. Compute next wait timeout; arm race-free wakeup only when sleeping. */
+            timeout = pg_compute_wait_timeout(stat_now, has_more_queued);
+            if (stat_report_pending)
+            {
+                int64 stat_rem = (last_stat_report_ms + 1000) - stat_now;
+                if (stat_rem <= 0)
+                    timeout = 0;
+                else if (timeout < 0 || stat_rem < timeout)
+                    timeout = (long) stat_rem;
+            }
+        }
         if (timeout != 0 && echoo_io_pipeline_prepare_pg_wait(io_pipeline))
             timeout = 0;
 
@@ -3607,6 +3651,20 @@ echoo_pgmq_main(Datum main_arg)
                 for (link = connection->links; link; link = link->next)
                     pump_sender(connection, link, now);
             }
+        }
+
+        /* Background workers never reach the backend idle loop that flushes
+         * pending table statistics, so without this the worker's inserts,
+         * updates and deletes on echoo_pgmq.messages are invisible to
+         * autovacuum until the worker exits and the table only bloats.
+         * Its non-forced form keys off the last transaction's stop time and
+         * so never flushes while the worker is idle; force at most once per
+         * second instead (cheap when nothing is pending). Must run outside a
+         * transaction. */
+        if (now - last_stat_report_ms >= 1000)
+        {
+            pgstat_report_stat(true);
+            last_stat_report_ms = now;
         }
 
         /* Phase 3b: Refill publisher credits, immediately flush all queued TLS

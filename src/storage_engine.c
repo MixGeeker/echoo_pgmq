@@ -25,6 +25,7 @@
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
+#include "catalog/pg_attribute.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type_d.h"
 #include "commands/sequence.h"
@@ -110,6 +111,31 @@
 #define ECHOO_MAX_EXHAUSTED_SWEEP 64
 #define ECHOO_STACK_SETTLE_MAX    256
 #define ECHOO_LINK_CLAIM_SAFETY_CAP 1024
+
+#if PG_VERSION_NUM >= 190000
+/* PostgreSQL 19 adds scan/option flags to these AM entry points and folds
+ * ExecInsertIndexTuples' booleans into EIIT_* flags. */
+#define ECHOO_INDEX_BEGINSCAN(heap, idx, snap, nkeys) \
+    index_beginscan((heap), (idx), (snap), NULL, (nkeys), 0, 0)
+#define ECHOO_TUPLE_UPDATE(rel, otid, slot, cid, snap, tmfd, lockmode, upd) \
+    table_tuple_update((rel), (otid), (slot), (cid), 0, (snap), InvalidSnapshot, \
+                       true, (tmfd), (lockmode), (upd))
+#define ECHOO_TUPLE_DELETE(rel, tid, cid, snap, tmfd) \
+    table_tuple_delete((rel), (tid), (cid), 0, (snap), InvalidSnapshot, true, (tmfd))
+#define ECHOO_INSERT_INDEX_TUPLES(rri, slot, estate, summarizing) \
+    ExecInsertIndexTuples((rri), (estate), (summarizing) ? EIIT_ONLY_SUMMARIZING : 0, \
+                          (slot), NIL, NULL)
+#else
+#define ECHOO_INDEX_BEGINSCAN(heap, idx, snap, nkeys) \
+    index_beginscan((heap), (idx), (snap), NULL, (nkeys), 0)
+#define ECHOO_TUPLE_UPDATE(rel, otid, slot, cid, snap, tmfd, lockmode, upd) \
+    table_tuple_update((rel), (otid), (slot), (cid), (snap), InvalidSnapshot, \
+                       true, (tmfd), (lockmode), (upd))
+#define ECHOO_TUPLE_DELETE(rel, tid, cid, snap, tmfd) \
+    table_tuple_delete((rel), (tid), (cid), (snap), InvalidSnapshot, true, (tmfd), false)
+#define ECHOO_INSERT_INDEX_TUPLES(rri, slot, estate, summarizing) \
+    ExecInsertIndexTuples((rri), (slot), (estate), false, false, NULL, NIL, (summarizing))
+#endif
 
 /* Process-local OID cache invalidated automatically by PG relcache/syscache. */
 typedef struct EchooOidCache
@@ -408,6 +434,75 @@ require_rel_oid(Oid nsp_oid, const char *relname)
     return oid;
 }
 
+/*
+ * The engine addresses columns by fixed attribute number. Verify the live
+ * table layout once per OID-cache refresh so that a future SQL version (or an
+ * administrator ALTER) that changes these tables makes the worker fall back to
+ * the SQL function path instead of writing into the wrong columns.
+ */
+typedef struct EchooExpectedColumn
+{
+    const char *name;
+    Oid type;
+} EchooExpectedColumn;
+
+static const EchooExpectedColumn expected_limits[NATTS_LIMITS] = {
+    {"singleton", BOOLOID}, {"max_messages", INT8OID}, {"max_bytes", INT8OID},
+    {"max_message_bytes", INT4OID}, {"message_count", INT8OID}, {"total_bytes", INT8OID}
+};
+static const EchooExpectedColumn expected_queues[NATTS_QUEUES] = {
+    {"queue_id", INT8OID}, {"name", TEXTOID}, {"max_messages", INT8OID},
+    {"max_bytes", INT8OID}, {"max_message_bytes", INT4OID}, {"max_attempts", INT4OID},
+    {"message_count", INT8OID}, {"total_bytes", INT8OID}, {"max_idempotency_keys", INT4OID},
+    {"idempotency_keys", INT4OID}, {"idempotency_window_seconds", INT4OID},
+    {"created_at", TIMESTAMPTZOID}
+};
+static const EchooExpectedColumn expected_acl[NATTS_ACL] = {
+    {"queue_id", INT8OID}, {"principal", TEXTOID}, {"principal_role", REGROLEOID},
+    {"can_produce", BOOLOID}, {"can_consume", BOOLOID}
+};
+static const EchooExpectedColumn expected_messages[NATTS_MESSAGES] = {
+    {"id", INT8OID}, {"queue_id", INT8OID}, {"body", BYTEAOID}, {"state", TEXTOID},
+    {"created_at", TIMESTAMPTZOID}, {"available_at", TIMESTAMPTZOID},
+    {"lease_until", TIMESTAMPTZOID}, {"owner", UUIDOID}, {"generation", INT8OID},
+    {"attempts", INT4OID}, {"attempt_limit", INT4OID}, {"exhausted", BOOLOID},
+    {"last_error", TEXTOID}
+};
+
+static bool storage_layout_unsupported = false;
+
+bool
+echoo_storage_batch_supported(void)
+{
+    return !storage_layout_unsupported;
+}
+
+static void
+verify_rel_layout(Oid relid, const char *relname,
+                  const EchooExpectedColumn *expected, int natts)
+{
+    Relation rel = table_open(relid, AccessShareLock);
+    TupleDesc desc = RelationGetDescr(rel);
+    int i;
+    bool ok = (desc->natts == natts);
+
+    for (i = 0; ok && i < natts; ++i)
+    {
+        Form_pg_attribute att = TupleDescAttr(desc, i);
+        if (att->attisdropped || att->atttypid != expected[i].type ||
+            strcmp(NameStr(att->attname), expected[i].name) != 0)
+            ok = false;
+    }
+    table_close(rel, AccessShareLock);
+    if (!ok)
+    {
+        storage_layout_unsupported = true;
+        ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+                        errmsg("echoo_pgmq: table echoo_pgmq.%s layout differs from the native batch engine",
+                               relname)));
+    }
+}
+
 static void
 resolve_oid_cache(void)
 {
@@ -446,8 +541,14 @@ resolve_oid_cache(void)
     oid_cache.messages_exhausted_idx = require_rel_oid(nsp_oid, "messages_exhausted");
     oid_cache.messages_dead_idx = require_rel_oid(nsp_oid, "messages_dead");
     oid_cache.messages_id_seq = require_rel_oid(nsp_oid, "messages_id_seq");
+
+    verify_rel_layout(oid_cache.limits_rel, "limits", expected_limits, NATTS_LIMITS);
+    verify_rel_layout(oid_cache.queues_rel, "queues", expected_queues, NATTS_QUEUES);
+    verify_rel_layout(oid_cache.acl_rel, "queue_acl", expected_acl, NATTS_ACL);
+    verify_rel_layout(oid_cache.messages_rel, "messages", expected_messages, NATTS_MESSAGES);
     oid_cache.valid = true;
 }
+
 
 /* ---------------- Per-Batch Working Structures (Transaction-Scoped) ---------------- */
 
@@ -758,9 +859,8 @@ update_msg_tuple_and_indexes(MsgIndexCtx *mctx,
     TU_UpdateIndexes update_indexes = TU_None;
     TM_Result tmres;
 
-    tmres = table_tuple_update(mctx->msg_rel, otid, new_slot, cid, snapshot,
-                               InvalidSnapshot, true, &tmfd,
-                               &lockmode, &update_indexes);
+    tmres = ECHOO_TUPLE_UPDATE(mctx->msg_rel, otid, new_slot, cid, snapshot,
+                               &tmfd, &lockmode, &update_indexes);
     if (tmres != TM_Ok)
         elog(ERROR, "echoo_pgmq: locked tuple update failed (tmres=%d)", (int) tmres);
 
@@ -774,9 +874,8 @@ update_msg_tuple_and_indexes(MsgIndexCtx *mctx,
         }
         else
         {
-            ExecInsertIndexTuples(mctx->fallback_rri, new_slot, *mctx->estate_p,
-                                  false, false, NULL, NIL,
-                                  (update_indexes == TU_Summarizing));
+            ECHOO_INSERT_INDEX_TUPLES(mctx->fallback_rri, new_slot, *mctx->estate_p,
+                                      (update_indexes == TU_Summarizing));
             ResetPerTupleExprContext(*mctx->estate_p);
         }
     }
@@ -793,9 +892,8 @@ update_quota_tuple_lazy(Relation rel, ResultRelInfo **rri_p, EState **estate_p,
     TU_UpdateIndexes update_indexes = TU_None;
     TM_Result tmres;
 
-    tmres = table_tuple_update(rel, otid, new_slot, cid, snapshot,
-                               InvalidSnapshot, true, &tmfd,
-                               &lockmode, &update_indexes);
+    tmres = ECHOO_TUPLE_UPDATE(rel, otid, new_slot, cid, snapshot,
+                               &tmfd, &lockmode, &update_indexes);
     if (tmres != TM_Ok)
         elog(ERROR, "echoo_pgmq: locked quota tuple update failed (tmres=%d)", (int) tmres);
 
@@ -809,8 +907,11 @@ update_quota_tuple_lazy(Relation rel, ResultRelInfo **rri_p, EState **estate_p,
             InitResultRelInfo(*rri_p, rel, rri_idx, NULL, 0);
             ExecOpenIndices(*rri_p, false);
         }
-        ExecInsertIndexTuples(*rri_p, new_slot, *estate_p, false, false, NULL, NIL,
-                              (update_indexes == TU_Summarizing));
+        /* Pass update=false because our synthetic EState has no planner
+         * RangeTblEntry; B-tree unique checks still recognize our own updated
+         * tuple version via xmax, and echoo_pgmq has no summarizing indexes. */
+        ECHOO_INSERT_INDEX_TUPLES(*rri_p, new_slot, *estate_p,
+                                  (update_indexes == TU_Summarizing));
         ResetPerTupleExprContext(*estate_p);
     }
 }
@@ -826,7 +927,7 @@ lock_limits_row(Relation limits_rel, Relation limits_pkey,
     TupleTableSlot *lock_slot = table_slot_create(limits_rel, NULL);
 
     ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_BOOLEQ, BoolGetDatum(true));
-    scan = index_beginscan(limits_rel, limits_pkey, snapshot, NULL, 1, 0);
+    scan = ECHOO_INDEX_BEGINSCAN(limits_rel, limits_pkey, snapshot, 1);
     index_rescan(scan, &skey, 1, NULL, 0);
 
     if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
@@ -880,7 +981,7 @@ lookup_queues_batch(Relation queues_rel, Relation queues_name_key,
     scan_slot = table_slot_create(queues_rel, NULL);
     if (lock_single_inline)
         lock_slot = table_slot_create(queues_rel, NULL);
-    scan = index_beginscan(queues_rel, queues_name_key, snapshot, NULL, 1, 0);
+    scan = ECHOO_INDEX_BEGINSCAN(queues_rel, queues_name_key, snapshot, 1);
 
     for (q = 0; q < queue_count; ++q)
     {
@@ -961,7 +1062,7 @@ lock_queues_ordered(Relation queues_rel, Relation queues_pkey,
 
     scan_slot = table_slot_create(queues_rel, NULL);
     lock_slot = table_slot_create(queues_rel, NULL);
-    scan = index_beginscan(queues_rel, queues_pkey, snapshot, NULL, 1, 0);
+    scan = ECHOO_INDEX_BEGINSCAN(queues_rel, queues_pkey, snapshot, 1);
 
     for (a = 0; a < n_lock; ++a)
     {
@@ -1024,7 +1125,7 @@ resolve_acl_entries_batch(Relation acl_rel, Relation acl_pkey, Snapshot snapshot
         return;
 
     slot = table_slot_create(acl_rel, NULL);
-    scan = index_beginscan(acl_rel, acl_pkey, snapshot, NULL, 2, 0);
+    scan = ECHOO_INDEX_BEGINSCAN(acl_rel, acl_pkey, snapshot, 2);
 
     for (i = 0; i < acl_count; ++i)
     {
@@ -1091,7 +1192,7 @@ sweep_exhausted_for_queue(MsgIndexCtx *mctx,
     ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(queue_id));
     ScanKeyInit(&skeys[1], 2, BTLessEqualStrategyNumber, F_TIMESTAMPTZ_LE, TimestampTzGetDatum(now));
 
-    scan = index_beginscan(mctx->msg_rel, mctx->exhausted_rel, snapshot, NULL, 2, 0);
+    scan = ECHOO_INDEX_BEGINSCAN(mctx->msg_rel, mctx->exhausted_rel, snapshot, 2);
     index_rescan(scan, skeys, 2, NULL, 0);
 
     while (moved < ECHOO_MAX_EXHAUSTED_SWEEP &&
@@ -1216,8 +1317,7 @@ flush_multi_insert(MsgIndexCtx *mctx,
     {
         for (k = 0; k < n_slots; ++k)
         {
-            ExecInsertIndexTuples(mctx->fallback_rri, slots[k], *mctx->estate_p,
-                                  false, false, NULL, NIL, false);
+            ECHOO_INSERT_INDEX_TUPLES(mctx->fallback_rri, slots[k], *mctx->estate_p, false);
             ResetPerTupleExprContext(*mctx->estate_p);
             ExecClearTuple(slots[k]);
         }
@@ -1281,6 +1381,11 @@ echoo_db_execute_batch(EchooBatch *batch)
         size_t global_bytes_left = batch->global_bytes_budget;
 
         int i, q;
+        /* Fixed for the whole transaction; local copies also let static
+         * analysis correlate the per-item arrays with their counts. */
+        const int n_publish = batch->publish_count;
+        const int n_settle = batch->settle_count;
+        const int n_claim = batch->claim_req_count;
 
         memset(&lctx, 0, sizeof(lctx));
         memset(&mctx, 0, sizeof(mctx));
@@ -1303,14 +1408,14 @@ echoo_db_execute_batch(EchooBatch *batch)
         now = GetCurrentTimestamp();
 
         /* Determine whether any operation modifies retained capacity or message indexes. */
-        if (batch->publish_count > 0)
+        if (n_publish > 0)
         {
             need_quota_locks = true;
             may_write_msg_idx = true;
         }
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
             may_write_msg_idx = true;
-        for (i = 0; i < batch->settle_count; ++i)
+        for (i = 0; i < n_settle; ++i)
         {
             if (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED)
                 need_quota_locks = true;
@@ -1321,11 +1426,11 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Collect unique queues and (queue, identity) ACL pairs across batch. */
-        if (batch->settle_count > 0)
+        if (n_settle > 0)
         {
-            settle_q_idx = palloc((size_t) batch->settle_count * sizeof(int));
-            settle_acl_idx = palloc((size_t) batch->settle_count * sizeof(int));
-            for (i = 0; i < batch->settle_count; ++i)
+            settle_q_idx = palloc((size_t) n_settle * sizeof(int));
+            settle_acl_idx = palloc((size_t) n_settle * sizeof(int));
+            for (i = 0; i < n_settle; ++i)
             {
                 bool q_lock = (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED);
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
@@ -1336,10 +1441,10 @@ echoo_db_execute_batch(EchooBatch *batch)
             }
         }
 
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            claim_states = palloc0((size_t) batch->claim_req_count * sizeof(*claim_states));
-            for (i = 0; i < batch->claim_req_count; ++i)
+            claim_states = palloc0((size_t) n_claim * sizeof(*claim_states));
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
@@ -1354,11 +1459,11 @@ echoo_db_execute_batch(EchooBatch *batch)
             }
         }
 
-        if (batch->publish_count > 0)
+        if (n_publish > 0)
         {
-            pub_q_idx = palloc((size_t) batch->publish_count * sizeof(int));
-            pub_acl_idx = palloc((size_t) batch->publish_count * sizeof(int));
-            for (i = 0; i < batch->publish_count; ++i)
+            pub_q_idx = palloc((size_t) n_publish * sizeof(int));
+            pub_acl_idx = palloc((size_t) n_publish * sizeof(int));
+            for (i = 0; i < n_publish; ++i)
             {
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
                                            batch->publishes[i].queue, true);
@@ -1369,7 +1474,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Attach claim request indices per queue for O(1) dispatch/fusion. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
             int *filled = palloc0((size_t) queue_count * sizeof(int));
             for (q = 0; q < queue_count; ++q)
@@ -1377,7 +1482,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (queues[q].claim_count > 0)
                     queues[q].claim_indices = palloc((size_t) queues[q].claim_count * sizeof(int));
             }
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 int qi = claim_states[i].q_idx;
                 queues[qi].claim_indices[filled[qi]++] = i;
@@ -1407,7 +1512,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         mctx.msg_rel = table_open(oid_cache.messages_rel, RowExclusiveLock);
         mctx.idx_lock = may_write_msg_idx ? RowExclusiveLock : AccessShareLock;
         mctx.pkey_rel = index_open(oid_cache.messages_pkey, mctx.idx_lock);
-        if (batch->claim_req_count > 0 || batch->publish_count > 0)
+        if (n_claim > 0 || n_publish > 0)
             mctx.visible_rel = index_open(oid_cache.messages_visible_idx, mctx.idx_lock);
 
         /* Enable direct PG 18 index_insert fast path when messages has standard indexes. */
@@ -1465,7 +1570,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         resolve_acl_entries_batch(acl_rel, acl_pkey, snapshot, queues, acls, acl_count);
 
         /* ---------------- Stage 1: Batch Settle (PG 18 nbtree SK_SEARCHARRAY) ---------------- */
-        if (batch->settle_count > 0)
+        if (n_settle > 0)
         {
             SettleCand stack_cands[ECHOO_STACK_SETTLE_MAX];
             Datum stack_ids[ECHOO_STACK_SETTLE_MAX];
@@ -1475,13 +1580,13 @@ echoo_db_execute_batch(EchooBatch *batch)
             bool sorted = true;
             int64 prev_id = PG_INT64_MIN;
 
-            if (batch->settle_count > ECHOO_STACK_SETTLE_MAX)
+            if (n_settle > ECHOO_STACK_SETTLE_MAX)
             {
-                cands = palloc((size_t) batch->settle_count * sizeof(*cands));
-                unique_ids = palloc((size_t) batch->settle_count * sizeof(*unique_ids));
+                cands = palloc((size_t) n_settle * sizeof(*cands));
+                unique_ids = palloc((size_t) n_settle * sizeof(*unique_ids));
             }
 
-            for (i = 0; i < batch->settle_count; ++i)
+            for (i = 0; i < n_settle; ++i)
             {
                 EchooBatchSettle *s = &batch->settles[i];
                 BatchQueueCtx *qctx = &queues[settle_q_idx[i]];
@@ -1547,7 +1652,7 @@ echoo_db_execute_batch(EchooBatch *batch)
 
                 /* Single PG 18 nbtree scan across all settled message IDs:
                  * adjacent IDs traverse leaf pages horizontally with a single pin. */
-                scan = index_beginscan(mctx.msg_rel, mctx.pkey_rel, snapshot, NULL, 1, 0);
+                scan = ECHOO_INDEX_BEGINSCAN(mctx.msg_rel, mctx.pkey_rel, snapshot, 1);
                 index_rescan(scan, &skey, 1, NULL, 0);
 
                 while (index_getnext_slot(scan, ForwardScanDirection, msg_scan_slot))
@@ -1633,8 +1738,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                                 Datum body_datum = msg_lock_slot->tts_values[ATT_MSG_BODY - 1];
                                 int64 body_len = (int64) (toast_raw_datum_size(body_datum) - VARHDRSZ);
 
-                                tmres = table_tuple_delete(mctx.msg_rel, &tid, cid, snapshot,
-                                                           InvalidSnapshot, true, &tmfd, false);
+                                tmres = ECHOO_TUPLE_DELETE(mctx.msg_rel, &tid, cid, snapshot, &tmfd);
                                 if (tmres != TM_Ok)
                                     elog(ERROR, "echoo_pgmq: locked tuple delete failed (tmres=%d)", (int) tmres);
 
@@ -1743,7 +1847,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                             /* Immediately release the consumer's inflight slot for Stage 2/3. */
                             if (claim_states)
                             {
-                                if (s->claim_req_idx >= 0 && s->claim_req_idx < batch->claim_req_count)
+                                if (s->claim_req_idx >= 0 && s->claim_req_idx < n_claim)
                                 {
                                     if (claim_states[s->claim_req_idx].effective_inflight > 0)
                                         claim_states[s->claim_req_idx].effective_inflight--;
@@ -1751,7 +1855,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                                 else
                                 {
                                     int r;
-                                    for (r = 0; r < batch->claim_req_count; ++r)
+                                    for (r = 0; r < n_claim; ++r)
                                     {
                                         if (memcmp(batch->claims[r].owner.data, s->owner.data, UUID_LEN) == 0)
                                         {
@@ -1803,9 +1907,9 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Compute final per-claim-request capacities after Stage 1 freed slots. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 BatchClaimState *st = &claim_states[i];
@@ -1842,7 +1946,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* ---------------- Stage 2: Batch Claim (Backlog FIFO Priority) ---------------- */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
             bool do_exhausted_sweep = saw_exhausted_message ||
                                       (now - last_exhausted_sweep >= ECHOO_EXHAUSTED_SWEEP_US);
@@ -1900,8 +2004,8 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (!vis_scan)
                 {
                     ensure_msg_visible_opened(&mctx);
-                    vis_scan = index_beginscan(mctx.msg_rel, mctx.visible_rel,
-                                               snapshot, NULL, 2, 0);
+                    vis_scan = ECHOO_INDEX_BEGINSCAN(mctx.msg_rel, mctx.visible_rel,
+                                                     snapshot, 2);
                 }
 
                 ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ,
@@ -2162,14 +2266,14 @@ echoo_db_execute_batch(EchooBatch *batch)
             ExecDropSingleTupleTableSlot(msg_scan_slot);
 
         /* ---------------- Stage 3: Batch Publish + Publish-and-Claim Fusion ---------------- */
-        if (batch->publish_count > 0 && lctx.loaded)
+        if (n_publish > 0 && lctx.loaded)
         {
             BulkInsertState bistate = GetBulkInsertState();
             TupleTableSlot *insert_slots[ECHOO_MULTI_INSERT_CHUNK];
             MsgInsertMeta insert_metas[ECHOO_MULTI_INSERT_CHUNK];
             int n_slots = 0;
-            int slots_alloc = (batch->publish_count < ECHOO_MULTI_INSERT_CHUNK)
-                                  ? batch->publish_count
+            int slots_alloc = (n_publish < ECHOO_MULTI_INSERT_CHUNK)
+                                  ? n_publish
                                   : ECHOO_MULTI_INSERT_CHUNK;
             int s_idx;
             text *ready_txt = cstring_to_text_with_len("ready", 5);
@@ -2183,7 +2287,7 @@ echoo_db_execute_batch(EchooBatch *batch)
 
             now = GetCurrentTimestamp();
 
-            for (i = 0; i < batch->publish_count; ++i)
+            for (i = 0; i < n_publish; ++i)
             {
                 EchooBatchPublish *p = &batch->publishes[i];
                 BatchQueueCtx *qctx = &queues[pub_q_idx[i]];
@@ -2385,9 +2489,9 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Finalize hit_empty flags for consumer links after Stage 2 + Stage 3. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 BatchClaimState *st = &claim_states[i];
@@ -2471,7 +2575,7 @@ echoo_db_execute_batch(EchooBatch *batch)
 
         /* ---------------- Stage 5: Fault Hook & Synchronous Commit ---------------- */
 #ifdef ECHOO_ENABLE_TEST_HOOKS
-        if (batch->settle_count > 0 && echoo_test_fail_settle_before_commit)
+        if (n_settle > 0 && echoo_test_fail_settle_before_commit)
             elog(ERROR, "echoo_pgmq: test-injected failure before settlement commit");
 #endif
 
