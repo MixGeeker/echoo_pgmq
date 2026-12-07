@@ -6,6 +6,9 @@
  * This is independently written code; it contains no Kafgres implementation.
  */
 #include "postgres.h"
+#if PG_VERSION_NUM < 180000
+#error "echoo_pgmq requires PostgreSQL 18 or newer"
+#endif
 #include "fmgr.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
@@ -19,6 +22,7 @@
 #include "utils/wait_event.h"
 #include "portability/instr_time.h"
 #include "echoo_pgmq.h"
+#include "echoo_io_pipeline.h"
 #include "echoo_storage_batch.h"
 
 #include <proton/condition.h>
@@ -88,7 +92,10 @@ static size_t cached_total_outgoing_bytes = 0;
 static pn_ssl_domain_t *tls_domain = NULL;
 static bool waitset_dirty = true;
 static bool batch_mode_enabled = true;
+static bool pipeline_mode_enabled = true;
+static EchooIoPipeline *io_pipeline = NULL;
 static int64 last_stat_report_ms = 0;
+static bool stat_report_pending = false;
 
 #define ECHOO_MAX_SESSIONS 8
 #define ECHOO_FRAME_BYTES 65536
@@ -96,18 +103,19 @@ static int64 last_stat_report_ms = 0;
 #define ECHOO_IO_PER_TURN 65536
 #define ECHOO_READ_BUDGET_PER_TURN (512 * 1024)
 #define ECHOO_WRITE_BUDGET_PER_TURN (1024 * 1024)
-#define ECHOO_PUB_MAX_CREDIT 256
+#define ECHOO_PUB_MAX_CREDIT 1024
 #define ECHOO_SESSION_INCOMING_CAP (4 * 1024 * 1024)
-#define ECHOO_SESSION_OUTGOING_WINDOW 1024
-#define ECHOO_BATCH_MAX_PUBS 2048
-#define ECHOO_BATCH_MAX_SETTLES 2048
-#define ECHOO_CONN_MAX_PUBS_PER_TURN 256
-#define ECHOO_CONN_MAX_SETTLES_PER_TURN 256
-#define ECHOO_BATCH_MAX_CLAIM_PER_LINK 256
+#define ECHOO_SESSION_OUTGOING_WINDOW 2048
+#define ECHOO_BATCH_MAX_PUBS 4096
+#define ECHOO_BATCH_MAX_SETTLES 4096
+#define ECHOO_CONN_MAX_PUBS_PER_TURN 512
+#define ECHOO_CONN_MAX_SETTLES_PER_TURN 512
+#define ECHOO_BATCH_MAX_CLAIM_PER_LINK 512
 #define ECHOO_INCOMING_REUSE_LIMIT (256 * 1024)
 #define ECHOO_PUB_ARENA_SHRINK_LIMIT (8 * 1024 * 1024)
 #define ECHOO_RECEIPT_POOL_MAX 1024
 #define ECHOO_CLOSE_GRACE_MS 5000
+#define ECHOO_PG_HASH_BUCKETS 64
 
 typedef struct EchooReceipt
 {
@@ -206,6 +214,9 @@ static EchooReceipt *receipt_freelist = NULL;
 static int receipt_freelist_count = 0;
 static EchooBatchHost batch_host;
 static bool batch_host_initialized = false;
+
+static bool pg_accept_pipeline_connection(pgsocket socket_fd);
+static void pg_run_pipeline_main(void);
 
 static int64
 now_ms(void)
@@ -1917,15 +1928,23 @@ static void
 accept_connections(pgsocket listener)
 {
     int accepted;
-    for (accepted = 0; accepted < 16; ++accepted)
+    int limit = pipeline_mode_enabled ? 64 : 16;
+    for (accepted = 0; accepted < limit; ++accepted)
     {
         pgsocket socket_fd = accept(listener, NULL, NULL);
         EchooConnection *connection;
         if (socket_fd == PGINVALID_SOCKET)
             return;
-        if (connection_count >= max_connections || !configure_client_socket(socket_fd))
+        if ((pipeline_mode_enabled ? echoo_io_pipeline_active_connections(io_pipeline) : connection_count) >= max_connections ||
+            !configure_client_socket(socket_fd))
         {
             closesocket(socket_fd);
+            continue;
+        }
+        if (pipeline_mode_enabled)
+        {
+            if (!pg_accept_pipeline_connection(socket_fd))
+                closesocket(socket_fd);
             continue;
         }
         connection = calloc(1, sizeof(*connection));
@@ -2062,11 +2081,7 @@ sync_waitset(WaitEventSet *waitset, pgsocket listener)
     {
         if (waitset)
             FreeWaitEventSet(waitset);
-#if PG_VERSION_NUM >= 170000
         waitset = CreateWaitEventSet(NULL, max_connections + 3);
-#else
-        waitset = CreateWaitEventSet(TopMemoryContext, max_connections + 3);
-#endif
         AddWaitEventToSet(waitset, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
         AddWaitEventToSet(waitset, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
         AddWaitEventToSet(waitset, WL_SOCKET_ACCEPT, listener, NULL, NULL);
@@ -2090,6 +2105,1427 @@ sync_waitset(WaitEventSet *waitset, pgsocket listener)
     return waitset;
 }
 
+/* =========================================================================
+ * Multi-threaded I/O Pipeline Coordinator (PG Main Thread Only)
+ * ========================================================================= */
+
+typedef struct EchooPgConn
+{
+    uint64 conn_id;
+    int thread_idx;
+    int budget_slot;
+    bool closed;
+    struct EchooPgConn *next;
+    struct EchooPgConn *hash_next;
+} EchooPgConn;
+
+typedef struct EchooPgReceipt
+{
+    int64 id;
+    int64 generation;
+    int64 deadline;
+    struct EchooPgReceipt *next;
+    struct EchooPgReceipt *prev;
+} EchooPgReceipt;
+
+typedef struct EchooPgConsumer
+{
+    uint64 conn_id;
+    uint64 link_id;
+    int thread_idx;
+    int budget_slot;
+    char *queue;
+    char identity[NAMEDATALEN];
+    pg_uuid_t owner;
+    uint64 remote_max_bytes;
+
+    int64 credit_limit;
+    int64 credit_consumed;
+    bool draining;
+    bool drain_pending;
+
+    int inflight;
+    int pending_settle_count;
+    int claim_req_idx;
+    int64 next_poll;
+    bool closed;
+
+    EchooPgReceipt *receipts;
+    EchooPgReceipt *receipts_tail;
+
+    struct EchooPgConsumer *next;
+    struct EchooPgConsumer *hash_next;
+} EchooPgConsumer;
+
+typedef struct EchooPgPubMeta
+{
+    uint64 conn_id;
+    uint64 link_id;
+    uint64 pub_seq;
+    int thread_idx;
+} EchooPgPubMeta;
+
+typedef struct EchooPgSettleMeta
+{
+    uint64 conn_id;
+    uint64 link_id;
+    int thread_idx;
+    int64 msg_id;
+    int64 generation;
+    uint64 remote_state;
+    EchooPgConsumer *consumer;
+} EchooPgSettleMeta;
+
+typedef struct EchooPgClaimMeta
+{
+    EchooPgConsumer *consumer;
+} EchooPgClaimMeta;
+
+typedef struct EchooPgBatchHost
+{
+    EchooBatch batch;
+    EchooPgPubMeta *pub_meta;
+    int pub_meta_cap;
+    EchooPgSettleMeta *settle_meta;
+    int settle_meta_cap;
+    EchooPgClaimMeta *claim_meta;
+    int claim_meta_cap;
+} EchooPgBatchHost;
+
+static EchooPgConn *pg_conns = NULL;
+static EchooPgConn *pg_conn_buckets[ECHOO_PG_HASH_BUCKETS];
+static EchooPgConsumer *pg_consumers = NULL;
+static EchooPgConsumer *pg_consumer_buckets[ECHOO_PG_HASH_BUCKETS];
+static EchooPgReceipt *pg_receipt_freelist = NULL;
+static int pg_receipt_freelist_count = 0;
+static int *pg_free_slots = NULL;
+static int pg_free_slot_top = 0;
+static uint64 pg_next_conn_id = 0;
+static EchooIoSubmitChunk *pg_queued_head[ECHOO_IO_MAX_THREADS];
+static EchooIoSubmitChunk *pg_queued_tail[ECHOO_IO_MAX_THREADS];
+static EchooIoSubmitChunk *pg_recycle_head = NULL;
+static EchooPgBatchHost pg_batch_host;
+
+static EchooPgReceipt *
+pg_alloc_receipt(void)
+{
+    EchooPgReceipt *r;
+    if (pg_receipt_freelist)
+    {
+        r = pg_receipt_freelist;
+        pg_receipt_freelist = r->next;
+        --pg_receipt_freelist_count;
+        memset(r, 0, sizeof(*r));
+        return r;
+    }
+    return calloc(1, sizeof(*r));
+}
+
+static void
+pg_release_receipt(EchooPgReceipt *r)
+{
+    if (!r)
+        return;
+    if (pg_receipt_freelist_count < ECHOO_RECEIPT_POOL_MAX)
+    {
+        r->next = pg_receipt_freelist;
+        pg_receipt_freelist = r;
+        ++pg_receipt_freelist_count;
+    }
+    else
+    {
+        free(r);
+    }
+}
+
+static void
+pg_drain_receipt_pool(void)
+{
+    while (pg_receipt_freelist)
+    {
+        EchooPgReceipt *next = pg_receipt_freelist->next;
+        free(pg_receipt_freelist);
+        pg_receipt_freelist = next;
+    }
+    pg_receipt_freelist_count = 0;
+}
+
+static void
+pg_consumer_append_receipt(EchooPgConsumer *c, int64 id, int64 generation, int64 deadline)
+{
+    EchooPgReceipt *r = pg_alloc_receipt();
+    if (!r)
+        return;
+    r->id = id;
+    r->generation = generation;
+    r->deadline = deadline;
+    r->prev = c->receipts_tail;
+    r->next = NULL;
+    if (c->receipts_tail)
+        c->receipts_tail->next = r;
+    else
+        c->receipts = r;
+    c->receipts_tail = r;
+    ++c->inflight;
+}
+
+static void
+pg_consumer_remove_receipt(EchooPgConsumer *c, int64 id, int64 generation)
+{
+    EchooPgReceipt *r = c->receipts;
+    while (r)
+    {
+        if (r->id == id && r->generation == generation)
+        {
+            if (r->prev)
+                r->prev->next = r->next;
+            else
+                c->receipts = r->next;
+            if (r->next)
+                r->next->prev = r->prev;
+            else
+                c->receipts_tail = r->prev;
+            r->prev = NULL;
+            r->next = NULL;
+            if (c->inflight > 0)
+                --c->inflight;
+            pg_release_receipt(r);
+            return;
+        }
+        r = r->next;
+    }
+}
+
+static EchooPgConn *
+pg_conn_lookup(uint64 conn_id)
+{
+    size_t bucket = (size_t) (conn_id & (ECHOO_PG_HASH_BUCKETS - 1));
+    EchooPgConn *c = pg_conn_buckets[bucket];
+    while (c)
+    {
+        if (c->conn_id == conn_id)
+            return c;
+        c = c->hash_next;
+    }
+    return NULL;
+}
+
+static void
+pg_conn_insert(EchooPgConn *conn)
+{
+    size_t bucket = (size_t) (conn->conn_id & (ECHOO_PG_HASH_BUCKETS - 1));
+    conn->next = pg_conns;
+    pg_conns = conn;
+    conn->hash_next = pg_conn_buckets[bucket];
+    pg_conn_buckets[bucket] = conn;
+}
+
+static EchooPgConsumer *
+pg_consumer_lookup(uint64 link_id)
+{
+    size_t bucket = (size_t) (link_id & (ECHOO_PG_HASH_BUCKETS - 1));
+    EchooPgConsumer *c = pg_consumer_buckets[bucket];
+    while (c)
+    {
+        if (c->link_id == link_id)
+            return c;
+        c = c->hash_next;
+    }
+    return NULL;
+}
+
+static void
+pg_consumer_insert(EchooPgConsumer *consumer)
+{
+    size_t bucket = (size_t) (consumer->link_id & (ECHOO_PG_HASH_BUCKETS - 1));
+    consumer->next = pg_consumers;
+    pg_consumers = consumer;
+    consumer->hash_next = pg_consumer_buckets[bucket];
+    pg_consumer_buckets[bucket] = consumer;
+}
+
+static void
+pg_free_consumer(EchooPgConsumer *c)
+{
+    EchooPgReceipt *r = c->receipts;
+    while (r)
+    {
+        EchooPgReceipt *next = r->next;
+        pg_release_receipt(r);
+        r = next;
+    }
+    free(c->queue);
+    free(c);
+}
+
+static void
+pg_prune_closed_entities(void)
+{
+    EchooPgConsumer **ccur = &pg_consumers;
+    EchooPgConn **kcur = &pg_conns;
+
+    while (*ccur)
+    {
+        EchooPgConsumer *c = *ccur;
+        if (c->closed)
+        {
+            size_t bucket = (size_t) (c->link_id & (ECHOO_PG_HASH_BUCKETS - 1));
+            EchooPgConsumer **hcur = &pg_consumer_buckets[bucket];
+            while (*hcur && *hcur != c)
+                hcur = &(*hcur)->hash_next;
+            if (*hcur)
+                *hcur = c->hash_next;
+            *ccur = c->next;
+            pg_free_consumer(c);
+            continue;
+        }
+        ccur = &c->next;
+    }
+
+    while (*kcur)
+    {
+        EchooPgConn *conn = *kcur;
+        if (conn->closed)
+        {
+            size_t bucket = (size_t) (conn->conn_id & (ECHOO_PG_HASH_BUCKETS - 1));
+            EchooPgConn **hcur = &pg_conn_buckets[bucket];
+            while (*hcur && *hcur != conn)
+                hcur = &(*hcur)->hash_next;
+            if (*hcur)
+                *hcur = conn->hash_next;
+            *kcur = conn->next;
+            if (conn->budget_slot >= 0)
+                pg_free_slots[pg_free_slot_top++] = conn->budget_slot;
+            free(conn);
+            continue;
+        }
+        kcur = &conn->next;
+    }
+}
+
+static bool
+pg_accept_pipeline_connection(pgsocket socket_fd)
+{
+    EchooPgConn *pg_conn;
+    int budget_slot;
+    uint64 conn_id;
+    int thread_idx;
+
+    if (pg_free_slot_top <= 0)
+        return false;
+    pg_conn = calloc(1, sizeof(*pg_conn));
+    if (!pg_conn)
+        return false;
+    budget_slot = pg_free_slots[--pg_free_slot_top];
+    echoo_io_pipeline_reset_conn_slot(io_pipeline, budget_slot);
+    conn_id = ++pg_next_conn_id;
+    thread_idx = echoo_io_pipeline_accept(io_pipeline, (echoo_socket_t) socket_fd,
+                                          conn_id, budget_slot);
+    if (thread_idx < 0)
+    {
+        pg_free_slots[pg_free_slot_top++] = budget_slot;
+        free(pg_conn);
+        return false;
+    }
+    pg_conn->conn_id = conn_id;
+    pg_conn->thread_idx = thread_idx;
+    pg_conn->budget_slot = budget_slot;
+    pg_conn_insert(pg_conn);
+    return true;
+}
+
+static EchooIoReplyChunk *
+pg_ensure_reply_chunk(EchooIoReplyChunk **replies, int thread_idx)
+{
+    if (!replies[thread_idx])
+        replies[thread_idx] = echoo_io_pipeline_acquire_reply(io_pipeline, thread_idx);
+    return replies[thread_idx];
+}
+
+static void
+pg_flush_replies(EchooIoReplyChunk **replies, int num_threads)
+{
+    int t;
+    for (t = 0; t < num_threads; ++t)
+    {
+        if (replies[t])
+        {
+            echoo_io_pipeline_send_reply(io_pipeline, replies[t]);
+            replies[t] = NULL;
+        }
+    }
+}
+
+static void
+pg_batch_host_init(EchooPgBatchHost *host)
+{
+    memset(host, 0, sizeof(*host));
+    echoo_batch_init(&host->batch);
+}
+
+static void
+pg_batch_host_free(EchooPgBatchHost *host)
+{
+    free(host->pub_meta);
+    free(host->settle_meta);
+    free(host->claim_meta);
+    echoo_batch_free(&host->batch);
+    memset(host, 0, sizeof(*host));
+}
+
+static bool
+pg_batch_host_push_pub(EchooPgBatchHost *host, EchooIoSubmitChunk *chunk,
+                       const EchooIoPubReq *req)
+{
+    EchooBatchPublish item;
+    int idx = host->batch.publish_count;
+    if (idx >= host->pub_meta_cap)
+    {
+        int new_cap = host->pub_meta_cap ? host->pub_meta_cap * 2 : 128;
+        EchooPgPubMeta *grown = realloc(host->pub_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return false;
+        host->pub_meta = grown;
+        host->pub_meta_cap = new_cap;
+    }
+    memset(&item, 0, sizeof(item));
+    item.queue = chunk->str_arena + req->queue_offset;
+    item.identity = chunk->str_arena + req->identity_offset;
+    item.body = chunk->body_arena + req->body_offset;
+    item.size = req->body_size;
+    item.fused_claim_idx = -1;
+    if (!echoo_batch_add_publish(&host->batch, &item))
+        return false;
+    host->pub_meta[idx].conn_id = req->conn_id;
+    host->pub_meta[idx].link_id = req->link_id;
+    host->pub_meta[idx].pub_seq = req->pub_seq;
+    host->pub_meta[idx].thread_idx = chunk->thread_idx;
+    return true;
+}
+
+static bool
+pg_batch_host_push_settle(EchooPgBatchHost *host, EchooIoSubmitChunk *chunk,
+                          const EchooIoSettleReq *req)
+{
+    EchooBatchSettle item;
+    EchooPgConsumer *consumer;
+    int idx = host->batch.settle_count;
+    if (idx >= host->settle_meta_cap)
+    {
+        int new_cap = host->settle_meta_cap ? host->settle_meta_cap * 2 : 128;
+        EchooPgSettleMeta *grown = realloc(host->settle_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return false;
+        host->settle_meta = grown;
+        host->settle_meta_cap = new_cap;
+    }
+    memset(&item, 0, sizeof(item));
+    item.queue = chunk->str_arena + req->queue_offset;
+    item.identity = chunk->str_arena + req->identity_offset;
+    memcpy(item.owner.data, req->owner.data, UUID_LEN);
+    item.id = (int64) req->msg_id;
+    item.generation = (int64) req->generation;
+    item.outcome = (EchooOutcome) req->outcome;
+    item.claim_req_idx = -1;
+    if (!echoo_batch_add_settle(&host->batch, &item))
+        return false;
+    consumer = pg_consumer_lookup(req->link_id);
+    host->settle_meta[idx].conn_id = req->conn_id;
+    host->settle_meta[idx].link_id = req->link_id;
+    host->settle_meta[idx].thread_idx = chunk->thread_idx;
+    host->settle_meta[idx].msg_id = (int64) req->msg_id;
+    host->settle_meta[idx].generation = (int64) req->generation;
+    host->settle_meta[idx].remote_state = (uint64) req->remote_state;
+    host->settle_meta[idx].consumer = consumer;
+    if (consumer && !consumer->closed)
+        ++consumer->pending_settle_count;
+    return true;
+}
+
+static int
+pg_batch_host_push_claim(EchooPgBatchHost *host, EchooPgConsumer *consumer,
+                         const EchooBatchClaimReq *req)
+{
+    int idx;
+    if (host->batch.claim_req_count >= host->claim_meta_cap)
+    {
+        int new_cap = host->claim_meta_cap ? host->claim_meta_cap * 2 : 64;
+        EchooPgClaimMeta *grown = realloc(host->claim_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return -1;
+        host->claim_meta = grown;
+        host->claim_meta_cap = new_cap;
+    }
+    idx = echoo_batch_add_claim(&host->batch, req);
+    if (idx < 0)
+        return -1;
+    host->claim_meta[idx].consumer = consumer;
+    consumer->claim_req_idx = idx;
+    return idx;
+}
+
+static bool
+pg_batch_has_activity_for_queue(const EchooPgBatchHost *host, const char *queue)
+{
+    int i;
+    for (i = 0; i < host->batch.publish_count; ++i)
+        if (strcmp(host->batch.publishes[i].queue, queue) == 0)
+            return true;
+    for (i = 0; i < host->batch.settle_count; ++i)
+        if ((host->batch.settles[i].outcome == ECHOO_OUTCOME_RELEASED ||
+             host->batch.settles[i].outcome == ECHOO_OUTCOME_MODIFIED) &&
+            strcmp(host->batch.settles[i].queue, queue) == 0)
+            return true;
+    return false;
+}
+
+static void
+pg_wake_empty_consumers_for_queue(const char *queue)
+{
+    EchooPgConsumer *c;
+    for (c = pg_consumers; c; c = c->next)
+        if (!c->closed && c->next_poll != 0 && strcmp(c->queue, queue) == 0)
+            c->next_poll = 0;
+}
+
+static void
+pg_pop_all_submits(int num_threads)
+{
+    int t;
+    for (t = 0; t < num_threads; ++t)
+    {
+        EchooIoSubmitChunk *list = echoo_io_pipeline_pop_submits(io_pipeline, t);
+        EchooIoSubmitChunk *tail;
+        if (!list)
+            continue;
+        tail = list;
+        while (tail->next)
+            tail = tail->next;
+        if (pg_queued_tail[t])
+            pg_queued_tail[t]->next = list;
+        else
+            pg_queued_head[t] = list;
+        pg_queued_tail[t] = tail;
+    }
+}
+
+static void
+pg_process_all_ctrls(int num_threads)
+{
+    EchooIoReplyChunk *auth_replies[ECHOO_IO_MAX_THREADS];
+    int t;
+
+    memset(auth_replies, 0, sizeof(auth_replies));
+
+    for (t = 0; t < num_threads; ++t)
+    {
+        EchooIoSubmitChunk *chunk;
+        for (chunk = pg_queued_head[t]; chunk; chunk = chunk->next)
+        {
+            while (chunk->ctrl_cursor < chunk->ctrl_count)
+            {
+                const EchooIoCtrlEvent *ev = &chunk->ctrls[chunk->ctrl_cursor++];
+                switch (ev->kind)
+                {
+                    case ECHOO_IO_CTRL_AUTH_REQ:
+                    {
+                        const char *queue = chunk->str_arena + ev->queue_offset;
+                        const char *identity = chunk->str_arena + ev->identity_offset;
+                        EchooPgConn *conn = pg_conn_lookup(ev->conn_id);
+                        bool ok = false;
+                        EchooIoReplyItem reply;
+                        EchooIoReplyChunk *rc;
+
+                        memset(&reply, 0, sizeof(reply));
+                        reply.kind = ECHOO_IO_REPLY_AUTH;
+                        reply.conn_id = ev->conn_id;
+                        reply.link_id = ev->link_id;
+
+                        if (conn && !conn->closed &&
+                            echoo_db_authorize(queue, identity, ev->publishing))
+                        {
+                            pg_uuid_t owner;
+                            if (pg_strong_random(owner.data, UUID_LEN))
+                            {
+                                owner.data[6] = (owner.data[6] & 0x0f) | 0x40;
+                                owner.data[8] = (owner.data[8] & 0x3f) | 0x80;
+                                memcpy(reply.owner.data, owner.data, UUID_LEN);
+                                ok = true;
+
+                                if (!ev->publishing)
+                                {
+                                    EchooPgConsumer *c = calloc(1, sizeof(*c));
+                                    if (c)
+                                        c->queue = strdup(queue);
+                                    if (c && c->queue)
+                                    {
+                                        c->conn_id = ev->conn_id;
+                                        c->link_id = ev->link_id;
+                                        c->thread_idx = t;
+                                        c->budget_slot = conn->budget_slot;
+                                        strlcpy(c->identity, identity, sizeof(c->identity));
+                                        c->owner = owner;
+                                        c->remote_max_bytes = ev->remote_max_bytes;
+                                        c->claim_req_idx = -1;
+                                        pg_consumer_insert(c);
+                                    }
+                                    else
+                                    {
+                                        if (c)
+                                        {
+                                            free(c->queue);
+                                            free(c);
+                                        }
+                                        ok = false;
+                                    }
+                                }
+                            }
+                        }
+                        reply.ok = ok;
+                        rc = pg_ensure_reply_chunk(auth_replies, t);
+                        if (rc)
+                            (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+                        break;
+                    }
+
+                    case ECHOO_IO_CTRL_CREDIT_UPDATE:
+                    {
+                        EchooPgConsumer *c = pg_consumer_lookup(ev->link_id);
+                        if (c && !c->closed)
+                        {
+                            c->credit_limit = (int64) ev->credit_limit;
+                            c->draining = ev->draining;
+                            if (ev->draining)
+                                c->next_poll = 0;
+                        }
+                        break;
+                    }
+
+                    case ECHOO_IO_CTRL_DRAIN_ACK:
+                    {
+                        EchooPgConsumer *c = pg_consumer_lookup(ev->link_id);
+                        if (c && !c->closed)
+                        {
+                            c->credit_consumed += (int64) ev->drained_delta;
+                            c->credit_limit = (int64) ev->credit_limit;
+                            c->draining = ev->draining;
+                            c->drain_pending = false;
+                        }
+                        break;
+                    }
+
+                    case ECHOO_IO_CTRL_LINK_CLOSED:
+                    {
+                        EchooPgConsumer *c = pg_consumer_lookup(ev->link_id);
+                        if (c)
+                            c->closed = true;
+                        break;
+                    }
+
+                    case ECHOO_IO_CTRL_CONN_CLOSED:
+                    {
+                        EchooPgConn *conn = pg_conn_lookup(ev->conn_id);
+                        EchooPgConsumer *c;
+                        for (c = pg_consumers; c; c = c->next)
+                            if (c->conn_id == ev->conn_id)
+                                c->closed = true;
+                        if (conn)
+                            conn->closed = true;
+                        break;
+                    }
+
+                    case ECHOO_IO_CTRL_CONN_UNPAUSED:
+                        break;
+
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+
+    /* Flush AUTH responses immediately without waiting for data batch fsync. */
+    pg_flush_replies(auth_replies, num_threads);
+}
+
+static bool
+pg_collect_submits_into_batch(EchooPgBatchHost *host, int num_threads)
+{
+    int pass;
+    int t;
+    bool has_more = false;
+    int fair_pub_share = Max(1, ECHOO_BATCH_MAX_PUBS / num_threads);
+    int fair_settle_share = Max(1, ECHOO_BATCH_MAX_SETTLES / num_threads);
+
+    /* Pass 0: give each thread a fair share; Pass 1: fill remaining headroom. */
+    for (pass = 0; pass < 2; ++pass)
+    {
+        for (t = 0; t < num_threads; ++t)
+        {
+            int taken_pubs = 0;
+            int taken_settles = 0;
+            int pub_cap = (pass == 0) ? fair_pub_share : ECHOO_BATCH_MAX_PUBS;
+            int settle_cap = (pass == 0) ? fair_settle_share : ECHOO_BATCH_MAX_SETTLES;
+
+            while (pg_queued_head[t])
+            {
+                EchooIoSubmitChunk *chunk = pg_queued_head[t];
+
+                while (chunk->settle_cursor < chunk->settle_count &&
+                       taken_settles < settle_cap &&
+                       host->batch.settle_count < ECHOO_BATCH_MAX_SETTLES)
+                {
+                    if (!pg_batch_host_push_settle(host, chunk,
+                                                   &chunk->settles[chunk->settle_cursor]))
+                        break;
+                    ++chunk->settle_cursor;
+                    ++taken_settles;
+                }
+
+                while (chunk->pub_cursor < chunk->pub_count &&
+                       taken_pubs < pub_cap &&
+                       host->batch.publish_count < ECHOO_BATCH_MAX_PUBS)
+                {
+                    if (!pg_batch_host_push_pub(host, chunk,
+                                                &chunk->pubs[chunk->pub_cursor]))
+                        break;
+                    ++chunk->pub_cursor;
+                    ++taken_pubs;
+                }
+
+                if (chunk->ctrl_cursor >= chunk->ctrl_count &&
+                    chunk->pub_cursor >= chunk->pub_count &&
+                    chunk->settle_cursor >= chunk->settle_count)
+                {
+                    pg_queued_head[t] = chunk->next;
+                    if (!pg_queued_head[t])
+                        pg_queued_tail[t] = NULL;
+                    chunk->next = pg_recycle_head;
+                    pg_recycle_head = chunk;
+                }
+                else
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    for (t = 0; t < num_threads; ++t)
+    {
+        if (pg_queued_head[t])
+        {
+            has_more = true;
+            break;
+        }
+    }
+    return has_more;
+}
+
+static void
+pg_collect_sender_claims(EchooPgBatchHost *host, EchooIoReplyChunk **replies, int64 now)
+{
+    EchooPgConsumer *c;
+    size_t global_buffered = echoo_io_pipeline_total_buffered_bytes(io_pipeline);
+    size_t max_buf = (size_t) max_buffer_bytes;
+    size_t msg_limit = (size_t) echoo_max_message_bytes;
+    bool global_ok = (max_buf >= msg_limit && global_buffered <= max_buf - msg_limit);
+    int i;
+
+    host->batch.global_bytes_budget = global_ok ? (max_buf - global_buffered) : 0;
+
+    for (c = pg_consumers; c; c = c->next)
+    {
+        int64 avail_credit;
+        int potential_avail;
+        int max_count;
+        size_t conn_out;
+        size_t conn_budget;
+        EchooBatchClaimReq req;
+
+        c->claim_req_idx = -1;
+        if (c->closed || c->drain_pending)
+            continue;
+
+        if (c->receipts && now >= c->receipts->deadline)
+        {
+            EchooIoReplyItem err;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+            c->closed = true;
+            memset(&err, 0, sizeof(err));
+            err.kind = ECHOO_IO_REPLY_LINK_ERROR;
+            err.conn_id = c->conn_id;
+            err.link_id = c->link_id;
+            err.error_code = ECHOO_IO_LINK_ERR_LEASE_EXPIRED;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &err, NULL, 0);
+            continue;
+        }
+
+        if (!global_ok)
+            continue;
+        conn_out = echoo_io_pipeline_conn_outgoing_bytes(io_pipeline, c->budget_slot);
+        conn_budget = (conn_out < msg_limit) ? (msg_limit - conn_out) : 0;
+        if (conn_budget == 0)
+            continue;
+
+        avail_credit = c->credit_limit - c->credit_consumed;
+        if (avail_credit <= 0)
+            continue;
+        potential_avail = (max_inflight - c->inflight) + c->pending_settle_count;
+        if (potential_avail <= 0)
+            continue;
+
+        if (now < c->next_poll)
+        {
+            if (!pg_batch_has_activity_for_queue(host, c->queue))
+                continue;
+            c->next_poll = 0;
+        }
+
+        max_count = (avail_credit > (int64) potential_avail) ? potential_avail : (int) avail_credit;
+        if (max_count > ECHOO_BATCH_MAX_CLAIM_PER_LINK)
+            max_count = ECHOO_BATCH_MAX_CLAIM_PER_LINK;
+
+        memset(&req, 0, sizeof(req));
+        req.queue = c->queue;
+        req.identity = c->identity;
+        req.owner = c->owner;
+        req.visibility_seconds = visibility_seconds;
+        req.link_inflight = c->inflight;
+        req.max_inflight = max_inflight;
+        req.credit = (avail_credit > INT_MAX) ? INT_MAX : (int) avail_credit;
+        req.max_count = max_count;
+        req.max_bytes_budget = conn_budget;
+        req.remote_max_bytes = c->remote_max_bytes;
+        (void) pg_batch_host_push_claim(host, c, &req);
+    }
+
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooPgConsumer *sc = host->settle_meta[i].consumer;
+        if (sc && !sc->closed && sc->claim_req_idx >= 0)
+            host->batch.settles[i].claim_req_idx = sc->claim_req_idx;
+    }
+}
+
+static void
+pg_dispatch_batch_committed(EchooPgBatchHost *host, EchooIoReplyChunk **replies, int64 now)
+{
+    int i;
+
+    /* 1. Dispatch settlements first. */
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooBatchSettle *s = &host->batch.settles[i];
+        EchooPgSettleMeta *meta = &host->settle_meta[i];
+        EchooPgConsumer *c = meta->consumer;
+        EchooIoReplyItem reply;
+        EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+
+        if (s->applied)
+        {
+            if (c)
+                pg_consumer_remove_receipt(c, meta->msg_id, meta->generation);
+        }
+        else if (c)
+        {
+            c->closed = true;
+        }
+
+        memset(&reply, 0, sizeof(reply));
+        reply.kind = ECHOO_IO_REPLY_SETTLE;
+        reply.conn_id = meta->conn_id;
+        reply.link_id = meta->link_id;
+        reply.msg_id = meta->msg_id;
+        reply.generation = meta->generation;
+        reply.remote_state = meta->remote_state;
+        reply.ok = s->applied;
+        if (rc)
+            (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+    }
+
+    /* 2. Dispatch publishes (PN_ACCEPTED / PN_REJECTED) and wake non-fused queues. */
+    {
+        const char *last_q = NULL;
+        bool last_has_cons = false;
+
+        for (i = 0; i < host->batch.publish_count; ++i)
+        {
+            EchooBatchPublish *p = &host->batch.publishes[i];
+            EchooPgPubMeta *meta = &host->pub_meta[i];
+            EchooIoReplyItem reply;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+            uint8 fb = ECHOO_IO_PUB_FB_NO_CONSUMER;
+
+            if (p->accepted)
+            {
+                if (p->fused_claim_idx >= 0)
+                {
+                    fb = ECHOO_IO_PUB_FB_FUSED;
+                }
+                else
+                {
+                    pg_wake_empty_consumers_for_queue(p->queue);
+                    if (!last_q || strcmp(last_q, p->queue) != 0)
+                    {
+                        EchooPgConsumer *qc;
+                        last_q = p->queue;
+                        last_has_cons = false;
+                        for (qc = pg_consumers; qc; qc = qc->next)
+                        {
+                            if (!qc->closed && strcmp(qc->queue, p->queue) == 0)
+                            {
+                                last_has_cons = true;
+                                break;
+                            }
+                        }
+                    }
+                    fb = last_has_cons ? ECHOO_IO_PUB_FB_UNFUSED : ECHOO_IO_PUB_FB_NO_CONSUMER;
+                }
+            }
+
+            memset(&reply, 0, sizeof(reply));
+            reply.kind = ECHOO_IO_REPLY_PUB;
+            reply.conn_id = meta->conn_id;
+            reply.link_id = meta->link_id;
+            reply.pub_seq = meta->pub_seq;
+            reply.ok = p->accepted;
+            reply.pub_feedback = fb;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+        }
+    }
+
+    /* 3. Dispatch claimed and Publish-and-Claim fused deliveries. */
+    for (i = 0; i < host->batch.claimed_count; ++i)
+    {
+        EchooBatchClaimedMsg *msg = &host->batch.claimed[i];
+        EchooPgConsumer *c = host->claim_meta[msg->req_index].consumer;
+        EchooIoReplyItem reply;
+        EchooIoReplyChunk *rc;
+
+        if (!c || c->closed)
+            continue;
+
+        rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+        memset(&reply, 0, sizeof(reply));
+        reply.kind = ECHOO_IO_REPLY_CLAIM;
+        reply.conn_id = c->conn_id;
+        reply.link_id = c->link_id;
+        reply.msg_id = msg->id;
+        reply.generation = msg->generation;
+        reply.body_size = msg->size;
+        reply.size_exceeded = msg->size_exceeded;
+
+        if (msg->size_exceeded || (c->remote_max_bytes && msg->size > c->remote_max_bytes))
+        {
+            reply.size_exceeded = true;
+            c->closed = true;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+            continue;
+        }
+
+        if (rc && echoo_io_reply_push(rc, &reply, msg->body, msg->size))
+        {
+            echoo_io_pipeline_add_in_transit_out(io_pipeline, c->budget_slot, msg->size);
+            c->credit_consumed += 1;
+            c->next_poll = 0;
+            pg_consumer_append_receipt(c, msg->id, msg->generation,
+                                       now + (int64) visibility_seconds * 1000);
+        }
+    }
+
+    /* 4. Update claim link states (empty backoff, drain, auth failure). */
+    for (i = 0; i < host->batch.claim_req_count; ++i)
+    {
+        EchooBatchClaimReq *req = &host->batch.claims[i];
+        EchooPgConsumer *c = host->claim_meta[i].consumer;
+        if (!c || c->closed)
+            continue;
+        if (req->auth_failed)
+        {
+            EchooIoReplyItem err;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+            c->closed = true;
+            memset(&err, 0, sizeof(err));
+            err.kind = ECHOO_IO_REPLY_LINK_ERROR;
+            err.conn_id = c->conn_id;
+            err.link_id = c->link_id;
+            err.error_code = ECHOO_IO_LINK_ERR_CLAIM_FAILED;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &err, NULL, 0);
+            continue;
+        }
+        if (req->hit_empty)
+        {
+            c->next_poll = now + poll_interval_ms;
+            if (c->draining)
+            {
+                EchooIoReplyItem dr;
+                EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+                c->drain_pending = true;
+                memset(&dr, 0, sizeof(dr));
+                dr.kind = ECHOO_IO_REPLY_DRAIN;
+                dr.conn_id = c->conn_id;
+                dr.link_id = c->link_id;
+                if (rc)
+                    (void) echoo_io_reply_push(rc, &dr, NULL, 0);
+            }
+        }
+    }
+}
+
+static void
+pg_dispatch_batch_fallback(EchooPgBatchHost *host, EchooIoReplyChunk **replies, int64 now)
+{
+    int total_ops = host->batch.publish_count + host->batch.settle_count + host->batch.claim_req_count;
+    int i;
+
+    /* Single-operation abort (e.g. 55P03 lock_timeout or commit-fault hook):
+     * avoid re-running the exact same failing transaction a second time. */
+    if (total_ops == 1 && batch_mode_enabled && echoo_storage_batch_supported())
+    {
+        if (host->batch.settle_count == 1)
+        {
+            EchooPgSettleMeta *meta = &host->settle_meta[0];
+            EchooIoReplyItem reply;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+            if (meta->consumer)
+                meta->consumer->closed = true;
+            memset(&reply, 0, sizeof(reply));
+            reply.kind = ECHOO_IO_REPLY_SETTLE;
+            reply.conn_id = meta->conn_id;
+            reply.link_id = meta->link_id;
+            reply.msg_id = meta->msg_id;
+            reply.generation = meta->generation;
+            reply.remote_state = meta->remote_state;
+            reply.ok = false;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+        }
+        else if (host->batch.publish_count == 1)
+        {
+            EchooPgPubMeta *meta = &host->pub_meta[0];
+            EchooIoReplyItem reply;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+            memset(&reply, 0, sizeof(reply));
+            reply.kind = ECHOO_IO_REPLY_PUB;
+            reply.conn_id = meta->conn_id;
+            reply.link_id = meta->link_id;
+            reply.pub_seq = meta->pub_seq;
+            reply.ok = false;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+        }
+        else if (host->batch.claim_req_count == 1)
+        {
+            EchooPgConsumer *c = host->claim_meta[0].consumer;
+            if (c)
+            {
+                EchooIoReplyItem err;
+                EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+                c->closed = true;
+                memset(&err, 0, sizeof(err));
+                err.kind = ECHOO_IO_REPLY_LINK_ERROR;
+                err.conn_id = c->conn_id;
+                err.link_id = c->link_id;
+                err.error_code = ECHOO_IO_LINK_ERR_CLAIM_FAILED;
+                if (rc)
+                    (void) echoo_io_reply_push(rc, &err, NULL, 0);
+            }
+        }
+        return;
+    }
+
+    /* Multi-operation batch aborted: isolate per-item via single-tx fallback. */
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooBatchSettle *s = &host->batch.settles[i];
+        EchooPgSettleMeta *meta = &host->settle_meta[i];
+        EchooPgConsumer *c = meta->consumer;
+        EchooIoReplyItem reply;
+        EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+        bool ok = echoo_db_settle(s->queue, s->identity, &s->owner,
+                                  s->id, s->generation, outcome_to_str(s->outcome));
+        if (ok)
+        {
+            if (c)
+                pg_consumer_remove_receipt(c, meta->msg_id, meta->generation);
+        }
+        else if (c)
+        {
+            c->closed = true;
+        }
+        memset(&reply, 0, sizeof(reply));
+        reply.kind = ECHOO_IO_REPLY_SETTLE;
+        reply.conn_id = meta->conn_id;
+        reply.link_id = meta->link_id;
+        reply.msg_id = meta->msg_id;
+        reply.generation = meta->generation;
+        reply.remote_state = meta->remote_state;
+        reply.ok = ok;
+        if (rc)
+            (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+    }
+
+    for (i = 0; i < host->batch.publish_count; ++i)
+    {
+        EchooBatchPublish *p = &host->batch.publishes[i];
+        EchooPgPubMeta *meta = &host->pub_meta[i];
+        EchooIoReplyItem reply;
+        EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, meta->thread_idx);
+        bool ok = echoo_db_publish(p->queue, p->identity, p->body, p->size);
+        if (ok)
+            pg_wake_empty_consumers_for_queue(p->queue);
+        memset(&reply, 0, sizeof(reply));
+        reply.kind = ECHOO_IO_REPLY_PUB;
+        reply.conn_id = meta->conn_id;
+        reply.link_id = meta->link_id;
+        reply.pub_seq = meta->pub_seq;
+        reply.ok = ok;
+        if (rc)
+            (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+    }
+
+    for (i = 0; i < host->batch.claim_req_count; ++i)
+    {
+        EchooPgConsumer *c = host->claim_meta[i].consumer;
+        EchooMessage message;
+        int res;
+        if (!c || c->closed || c->drain_pending ||
+            (c->credit_limit - c->credit_consumed) <= 0 ||
+            c->inflight >= max_inflight)
+            continue;
+        res = echoo_db_claim(c->queue, c->identity, &c->owner, visibility_seconds, &message);
+        if (res < 0)
+        {
+            EchooIoReplyItem err;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+            c->closed = true;
+            memset(&err, 0, sizeof(err));
+            err.kind = ECHOO_IO_REPLY_LINK_ERROR;
+            err.conn_id = c->conn_id;
+            err.link_id = c->link_id;
+            err.error_code = ECHOO_IO_LINK_ERR_CLAIM_FAILED;
+            if (rc)
+                (void) echoo_io_reply_push(rc, &err, NULL, 0);
+        }
+        else if (res == 0)
+        {
+            c->next_poll = now + poll_interval_ms;
+            if (c->draining)
+            {
+                EchooIoReplyItem dr;
+                EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+                c->drain_pending = true;
+                memset(&dr, 0, sizeof(dr));
+                dr.kind = ECHOO_IO_REPLY_DRAIN;
+                dr.conn_id = c->conn_id;
+                dr.link_id = c->link_id;
+                if (rc)
+                    (void) echoo_io_reply_push(rc, &dr, NULL, 0);
+            }
+        }
+        else
+        {
+            EchooIoReplyItem reply;
+            EchooIoReplyChunk *rc = pg_ensure_reply_chunk(replies, c->thread_idx);
+            memset(&reply, 0, sizeof(reply));
+            reply.kind = ECHOO_IO_REPLY_CLAIM;
+            reply.conn_id = c->conn_id;
+            reply.link_id = c->link_id;
+            reply.msg_id = message.id;
+            reply.generation = message.generation;
+            reply.body_size = message.size;
+            if (c->remote_max_bytes && message.size > c->remote_max_bytes)
+            {
+                reply.size_exceeded = true;
+                c->closed = true;
+                if (rc)
+                    (void) echoo_io_reply_push(rc, &reply, NULL, 0);
+            }
+            else if (rc && echoo_io_reply_push(rc, &reply, message.body, message.size))
+            {
+                echoo_io_pipeline_add_in_transit_out(io_pipeline, c->budget_slot, message.size);
+                c->credit_consumed += 1;
+                c->next_poll = 0;
+                pg_consumer_append_receipt(c, message.id, message.generation,
+                                           now + (int64) visibility_seconds * 1000);
+            }
+            free(message.body);
+        }
+    }
+}
+
+static long
+pg_compute_wait_timeout(int64 now, bool has_more_queued)
+{
+    EchooPgConsumer *c;
+    size_t global_buffered;
+    size_t max_buf = (size_t) max_buffer_bytes;
+    size_t msg_limit = (size_t) echoo_max_message_bytes;
+    bool global_ok;
+    long timeout = -1;
+
+    if (has_more_queued)
+        return 0;
+    if (!pg_consumers)
+        return -1;
+
+    global_buffered = echoo_io_pipeline_total_buffered_bytes(io_pipeline);
+    global_ok = (max_buf >= msg_limit && global_buffered <= max_buf - msg_limit);
+
+    for (c = pg_consumers; c; c = c->next)
+    {
+        if (c->closed)
+            continue;
+        if (c->receipts)
+        {
+            int64 rem = c->receipts->deadline - now;
+            if (rem <= 0)
+                return 0;
+            if (timeout < 0 || rem < timeout)
+                timeout = (long) rem;
+        }
+        if (c->drain_pending)
+            continue;
+        if ((c->credit_limit - c->credit_consumed) > 0 &&
+            c->inflight < max_inflight &&
+            global_ok &&
+            echoo_io_pipeline_conn_outgoing_bytes(io_pipeline, c->budget_slot) < msg_limit)
+        {
+            if (c->next_poll == 0)
+                return 0;
+            else
+            {
+                int64 rem = c->next_poll - now;
+                if (rem <= 0)
+                    return 0;
+                if (timeout < 0 || rem < timeout)
+                    timeout = (long) rem;
+            }
+        }
+    }
+
+    return timeout;
+}
+
+static void
+pg_run_pipeline_main(void)
+{
+    EchooIoConfig cfg;
+    char errbuf[256];
+    pgsocket listener;
+    WaitEventSet *waitset;
+    WaitEvent events[4];
+    int num_threads;
+    int slot_count;
+    int i;
+
+    if (!tls_certificate[0] || !tls_private_key[0] || !tls_ca_file[0])
+        ereport(FATAL, (errmsg("echoo_pgmq: enabled listener requires TLS certificate, private key and client CA"),
+                        errhint("Configure echoo_pgmq.tls_certificate, tls_private_key and tls_ca_file.")));
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.num_threads = ECHOO_IO_DEFAULT_THREADS;
+    cfg.max_connections = max_connections;
+    cfg.max_links_per_conn = max_links;
+    cfg.max_inflight_per_link = max_inflight;
+    cfg.max_message_bytes = echoo_max_message_bytes;
+    cfg.max_buffer_bytes = max_buffer_bytes;
+    cfg.visibility_seconds = visibility_seconds;
+    cfg.poll_interval_ms = poll_interval_ms;
+    cfg.idle_timeout_ms = idle_timeout_ms;
+    cfg.tls_certificate = tls_certificate;
+    cfg.tls_private_key = tls_private_key;
+    cfg.tls_ca_file = tls_ca_file;
+
+    io_pipeline = echoo_io_pipeline_start(&cfg, errbuf, sizeof(errbuf));
+    if (!io_pipeline)
+        ereport(FATAL, (errmsg("echoo_pgmq: %s", errbuf),
+                        errhint("Use a Proton OpenSSL build, PEM files, and a dedicated client CA. No plaintext fallback exists.")));
+
+    num_threads = echoo_io_pipeline_thread_count(io_pipeline);
+    slot_count = echoo_io_pipeline_slot_count(io_pipeline);
+    pg_free_slots = malloc(sizeof(int) * (size_t) slot_count);
+    if (!pg_free_slots)
+        ereport(FATAL, (errmsg("echoo_pgmq: out of memory allocating slot table")));
+    pg_free_slot_top = 0;
+    for (i = slot_count - 1; i >= 0; --i)
+        pg_free_slots[pg_free_slot_top++] = i;
+
+    pg_batch_host_init(&pg_batch_host);
+    listener = create_listener();
+
+    /* Advertise the worker in pg_stat_activity only after the listener socket
+     * and I/O pipeline threads are bound and ready to accept connections. */
+    BackgroundWorkerInitializeConnection(database, worker_role, BGWORKER_BYPASS_ROLELOGINCHECK);
+    echoo_storage_init_session();
+
+    waitset = CreateWaitEventSet(NULL, 4);
+    AddWaitEventToSet(waitset, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+    AddWaitEventToSet(waitset, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+    AddWaitEventToSet(waitset, WL_SOCKET_ACCEPT, listener, NULL, (void *) (uintptr_t) 1);
+    AddWaitEventToSet(waitset, WL_SOCKET_READABLE,
+                      (pgsocket) echoo_io_pipeline_pg_wake_fd(io_pipeline),
+                      NULL, (void *) (uintptr_t) 2);
+
+    ereport(LOG, (errmsg("echoo_pgmq: AMQP 1.0 mutual-TLS listener started on %s:%d (%d I/O threads)",
+                         listen_address, port, num_threads)));
+
+    while (!stop_requested)
+    {
+        EchooIoReplyChunk *replies[ECHOO_IO_MAX_THREADS];
+        int64 now;
+        bool has_more_queued;
+        long timeout;
+        int count;
+
+        ResetLatch(MyLatch);
+        CHECK_FOR_INTERRUPTS();
+        if (reload_requested)
+        {
+            reload_requested = false;
+            ProcessConfigFile(PGC_SIGHUP);
+        }
+
+        memset(replies, 0, sizeof(replies));
+
+        /* 1. Drain all I/O threads' submitted chunks and process control events. */
+        pg_pop_all_submits(num_threads);
+        pg_process_all_ctrls(num_threads);
+
+        /* 2. Collect publishes and settles fairly up to 4096/4096 without copying. */
+        has_more_queued = pg_collect_submits_into_batch(&pg_batch_host, num_threads);
+
+        /* 3. Collect consumer claims (including same-batch Publish-and-Claim fusion). */
+        now = now_ms();
+        pg_collect_sender_claims(&pg_batch_host, replies, now);
+
+        /* 4. Execute single synchronous PostgreSQL 18 transaction and dispatch replies. */
+        if (pg_batch_host.batch.publish_count > 0 ||
+            pg_batch_host.batch.settle_count > 0 ||
+            pg_batch_host.batch.claim_req_count > 0)
+        {
+            if (batch_mode_enabled && echoo_db_execute_batch(&pg_batch_host.batch))
+                pg_dispatch_batch_committed(&pg_batch_host, replies, now_ms());
+            else
+            {
+                if (!echoo_storage_batch_supported() && batch_mode_enabled)
+                {
+                    /* Keep serving through the SQL functions; never write columns by
+                     * position into a table layout this binary does not know. */
+                    batch_mode_enabled = false;
+                    ereport(WARNING, (errmsg("echoo_pgmq: native batch engine disabled; using SQL function path")));
+                }
+                pg_dispatch_batch_fallback(&pg_batch_host, replies, now_ms());
+            }
+            stat_report_pending = true;
+        }
+
+        /* 5. Immediately push all replies back to I/O threads before recycling. */
+        pg_flush_replies(replies, num_threads);
+
+        /* 6. Reset per-batch consumer state, batch arrays, recycle consumed chunks,
+         *    and free closed consumer/connection shadow records. */
+        for (i = 0; i < pg_batch_host.batch.settle_count; ++i)
+        {
+            EchooPgConsumer *c = pg_batch_host.settle_meta[i].consumer;
+            if (c && c->pending_settle_count > 0)
+                --c->pending_settle_count;
+        }
+        for (i = 0; i < pg_batch_host.batch.claim_req_count; ++i)
+        {
+            EchooPgConsumer *c = pg_batch_host.claim_meta[i].consumer;
+            if (c)
+                c->claim_req_idx = -1;
+        }
+        echoo_batch_reset(&pg_batch_host.batch);
+
+        while (pg_recycle_head)
+        {
+            EchooIoSubmitChunk *next = pg_recycle_head->next;
+            echoo_io_pipeline_recycle_submit(io_pipeline, pg_recycle_head);
+            pg_recycle_head = next;
+        }
+        pg_prune_closed_entities();
+
+        /* Background workers never reach the backend idle loop that flushes
+         * pending table statistics, so force a flush at most once per second
+         * outside a transaction. When idle with pending stats, bound the next
+         * wait so autovacuum still sees recent writes promptly. */
+        {
+            int64 stat_now = now_ms();
+            if (stat_now - last_stat_report_ms >= 1000)
+            {
+                pgstat_report_stat(true);
+                last_stat_report_ms = stat_now;
+                stat_report_pending = false;
+            }
+
+            /* 7. Compute next wait timeout; arm race-free wakeup only when sleeping. */
+            timeout = pg_compute_wait_timeout(stat_now, has_more_queued);
+            if (stat_report_pending)
+            {
+                int64 stat_rem = (last_stat_report_ms + 1000) - stat_now;
+                if (stat_rem <= 0)
+                    timeout = 0;
+                else if (timeout < 0 || stat_rem < timeout)
+                    timeout = (long) stat_rem;
+            }
+        }
+        if (timeout != 0 && echoo_io_pipeline_prepare_pg_wait(io_pipeline))
+            timeout = 0;
+
+        count = WaitEventSetWait(waitset, timeout, events, 4, PG_WAIT_EXTENSION);
+        for (i = 0; i < count; ++i)
+        {
+            if (events[i].user_data == (void *) (uintptr_t) 1 ||
+                (events[i].events & WL_SOCKET_ACCEPT))
+                accept_connections(listener);
+        }
+    }
+
+    FreeWaitEventSet(waitset);
+    closesocket(listener);
+
+    for (i = 0; i < num_threads; ++i)
+    {
+        while (pg_queued_head[i])
+        {
+            EchooIoSubmitChunk *next = pg_queued_head[i]->next;
+            echoo_io_pipeline_recycle_submit(io_pipeline, pg_queued_head[i]);
+            pg_queued_head[i] = next;
+        }
+        pg_queued_tail[i] = NULL;
+    }
+
+    echoo_io_pipeline_stop(io_pipeline);
+    io_pipeline = NULL;
+
+    while (pg_consumers)
+    {
+        EchooPgConsumer *next = pg_consumers->next;
+        pg_free_consumer(pg_consumers);
+        pg_consumers = next;
+    }
+    memset(pg_consumer_buckets, 0, sizeof(pg_consumer_buckets));
+    while (pg_conns)
+    {
+        EchooPgConn *next = pg_conns->next;
+        free(pg_conns);
+        pg_conns = next;
+    }
+    memset(pg_conn_buckets, 0, sizeof(pg_conn_buckets));
+    free(pg_free_slots);
+    pg_free_slots = NULL;
+    pg_free_slot_top = 0;
+    pg_drain_receipt_pool();
+    pg_batch_host_free(&pg_batch_host);
+}
+
 void
 echoo_pgmq_main(Datum main_arg)
 {
@@ -2109,22 +3545,21 @@ echoo_pgmq_main(Datum main_arg)
 #endif
 #endif
     BackgroundWorkerUnblockSignals();
-#if PG_VERSION_NUM >= 170000
-    BackgroundWorkerInitializeConnection(database, worker_role, BGWORKER_BYPASS_ROLELOGINCHECK);
-#else
-    /* PostgreSQL 16 requires a LOGIN role even for managed workers. Configure
-     * no password and reject this role explicitly in pg_hba.conf. */
-    BackgroundWorkerInitializeConnection(database, worker_role, 0);
-#endif
-    echoo_storage_init_session();
-    batch_host_init(&batch_host);
-    batch_host_initialized = true;
-    initialize_tls();
 #ifdef WIN32
     /* PG's Winsock wrappers otherwise emulate blocking even on an OS
      * nonblocking socket. This worker never uses blocking network calls. */
     pgwin32_noblock = 1;
 #endif
+    if (pipeline_mode_enabled)
+    {
+        pg_run_pipeline_main();
+        proc_exit(0);
+    }
+    BackgroundWorkerInitializeConnection(database, worker_role, BGWORKER_BYPASS_ROLELOGINCHECK);
+    echoo_storage_init_session();
+    batch_host_init(&batch_host);
+    batch_host_initialized = true;
+    initialize_tls();
     listener = create_listener();
     events = MemoryContextAllocZero(TopMemoryContext, sizeof(*events) * (max_connections + 2));
     ereport(LOG, (errmsg("echoo_pgmq: AMQP 1.0 mutual-TLS listener started on %s:%d", listen_address, port)));

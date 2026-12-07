@@ -5,7 +5,7 @@ option(ECHOO_ENABLE_TEST_HOOKS "Compile administrator-only deterministic fault-i
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(PG_CONFIG "pg_config" CACHE FILEPATH "PostgreSQL 16, 17 or 18 pg_config executable")
+set(PG_CONFIG "pg_config" CACHE FILEPATH "PostgreSQL 18+ pg_config executable")
 set(PROTON_ROOT "" CACHE PATH "Qpid Proton 0.40 installation (OpenSSL backend required)")
 set(POSTGRES_LIBRARY "" CACHE FILEPATH "Windows PostgreSQL postgres.lib import library")
 
@@ -19,8 +19,8 @@ function(pg_config_value option output)
   set(${output} "${value}" PARENT_SCOPE)
 endfunction()
 pg_config_value(--version PG_VERSION_STRING)
-if(NOT PG_VERSION_STRING MATCHES "PostgreSQL (16|17|18|19)\\.")
-  message(FATAL_ERROR "Supported PostgreSQL major versions: 16, 17, 18 and 19; found ${PG_VERSION_STRING}")
+if(NOT PG_VERSION_STRING MATCHES "PostgreSQL (18|19)\\.")
+  message(FATAL_ERROR "Supported PostgreSQL major versions: 18 and 19 (PG 18+ required); found ${PG_VERSION_STRING}")
 endif()
 pg_config_value(--includedir-server PG_INCLUDEDIR_SERVER)
 pg_config_value(--includedir PG_INCLUDEDIR)
@@ -33,11 +33,12 @@ find_path(PROTON_INCLUDE_DIR proton/connection_driver.h
 find_library(PROTON_LIBRARY NAMES qpid-proton libqpid-proton
   HINTS "${PROTON_ROOT}/lib" "${PROTON_ROOT}/lib64" REQUIRED)
 
-add_library(echoo_pgmq MODULE src/echoo_pgmq.c src/storage.c src/storage_engine.c src/message.c src/message_validate.c)
+add_library(echoo_pgmq MODULE src/echoo_pgmq.c src/io_pipeline.c src/storage.c src/storage_engine.c src/message.c src/message_validate.c)
 set_target_properties(echoo_pgmq PROPERTIES PREFIX "" OUTPUT_NAME "echoo_pgmq"
   BUILD_RPATH "${PROTON_ROOT}/lib;${PROTON_ROOT}/lib64"
   INSTALL_RPATH "$ORIGIN")
-target_include_directories(echoo_pgmq PRIVATE include "${PG_INCLUDEDIR_SERVER}" "${PG_INCLUDEDIR}" "${PROTON_INCLUDE_DIR}")
+target_include_directories(echoo_pgmq PRIVATE include)
+target_include_directories(echoo_pgmq SYSTEM PRIVATE "${PG_INCLUDEDIR_SERVER}" "${PG_INCLUDEDIR}" "${PROTON_INCLUDE_DIR}")
 target_link_libraries(echoo_pgmq PRIVATE "${PROTON_LIBRARY}")
 if(ECHOO_ENABLE_TEST_HOOKS)
   target_compile_definitions(echoo_pgmq PRIVATE ECHOO_ENABLE_TEST_HOOKS=1)
@@ -52,6 +53,8 @@ if(WIN32)
   endif()
   target_link_libraries(echoo_pgmq PRIVATE "${POSTGRES_LIBRARY}" ws2_32)
 else()
+  find_package(Threads REQUIRED)
+  target_link_libraries(echoo_pgmq PRIVATE Threads::Threads)
   target_compile_options(echoo_pgmq PRIVATE -Wall -Wextra -Wformat=2 -Werror=implicit-function-declaration)
   if(APPLE)
     target_link_options(echoo_pgmq PRIVATE "-undefined" "dynamic_lookup")
