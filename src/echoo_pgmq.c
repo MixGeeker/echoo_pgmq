@@ -18,6 +18,7 @@
 #include "utils/wait_event.h"
 #include "portability/instr_time.h"
 #include "echoo_pgmq.h"
+#include "echoo_storage_batch.h"
 
 #include <proton/condition.h>
 #include <proton/codec.h>
@@ -34,6 +35,7 @@
 #include <proton/terminus.h>
 #include <proton/transport.h>
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #ifndef WIN32
@@ -81,12 +83,28 @@ bool echoo_test_fail_settle_before_commit = false;
 static volatile sig_atomic_t stop_requested = false;
 static volatile sig_atomic_t reload_requested = false;
 static size_t inbound_bytes = 0;
+static size_t cached_total_outgoing_bytes = 0;
 static pn_ssl_domain_t *tls_domain = NULL;
+static bool waitset_dirty = true;
+static bool batch_mode_enabled = true;
 
 #define ECHOO_MAX_SESSIONS 8
 #define ECHOO_FRAME_BYTES 65536
-#define ECHOO_EVENTS_PER_TURN 256
+#define ECHOO_EVENTS_PER_TURN 2048
 #define ECHOO_IO_PER_TURN 65536
+#define ECHOO_READ_BUDGET_PER_TURN (512 * 1024)
+#define ECHOO_WRITE_BUDGET_PER_TURN (1024 * 1024)
+#define ECHOO_PUB_MAX_CREDIT 256
+#define ECHOO_SESSION_INCOMING_CAP (4 * 1024 * 1024)
+#define ECHOO_SESSION_OUTGOING_WINDOW 1024
+#define ECHOO_BATCH_MAX_PUBS 2048
+#define ECHOO_BATCH_MAX_SETTLES 2048
+#define ECHOO_CONN_MAX_PUBS_PER_TURN 256
+#define ECHOO_CONN_MAX_SETTLES_PER_TURN 256
+#define ECHOO_BATCH_MAX_CLAIM_PER_LINK 256
+#define ECHOO_INCOMING_REUSE_LIMIT (256 * 1024)
+#define ECHOO_PUB_ARENA_SHRINK_LIMIT (8 * 1024 * 1024)
+#define ECHOO_RECEIPT_POOL_MAX 1024
 #define ECHOO_CLOSE_GRACE_MS 5000
 
 typedef struct EchooReceipt
@@ -96,6 +114,8 @@ typedef struct EchooReceipt
     int64 generation;
     int64 deadline;
     struct EchooReceipt *next;
+    struct EchooReceipt *prev;
+    bool settling;
 } EchooReceipt;
 
 typedef struct EchooLink
@@ -111,6 +131,12 @@ typedef struct EchooLink
     int64 next_poll;
     bool closed;
     struct EchooLink *next;
+    EchooReceipt *receipts_tail;
+    int pending_batch_refs;
+    int pending_settle_count;
+    int claim_req_idx;
+    bool remote_detached;
+    bool pub_refill_needed;
 } EchooLink;
 
 typedef struct EchooConnection
@@ -126,10 +152,58 @@ typedef struct EchooConnection
     int64 closing_at;
     EchooLink *links;
     struct EchooConnection *next;
+    int wait_pos;
+    uint32 wait_flags;
+    size_t cached_outgoing_bytes;
+    int pending_batch_refs;
+    pn_session_t *deferred_sessions[ECHOO_MAX_SESSIONS];
+    int deferred_session_count;
 } EchooConnection;
+
+typedef struct EchooPubMeta
+{
+    EchooConnection *connection;
+    EchooLink *link;
+    pn_delivery_t *delivery;
+    size_t body_offset;
+    size_t body_size;
+} EchooPubMeta;
+
+typedef struct EchooSettleMeta
+{
+    EchooConnection *connection;
+    EchooLink *link;
+    pn_delivery_t *delivery;
+    EchooReceipt *receipt;
+    uint64 remote_state;
+} EchooSettleMeta;
+
+typedef struct EchooClaimMeta
+{
+    EchooConnection *connection;
+    EchooLink *link;
+} EchooClaimMeta;
+
+typedef struct EchooBatchHost
+{
+    EchooBatch batch;
+    EchooPubMeta *pub_meta;
+    int pub_meta_cap;
+    EchooSettleMeta *settle_meta;
+    int settle_meta_cap;
+    EchooClaimMeta *claim_meta;
+    int claim_meta_cap;
+    unsigned char *pub_arena;
+    size_t pub_arena_used;
+    size_t pub_arena_cap;
+} EchooBatchHost;
 
 static EchooConnection *connections = NULL;
 static int connection_count = 0;
+static EchooReceipt *receipt_freelist = NULL;
+static int receipt_freelist_count = 0;
+static EchooBatchHost batch_host;
+static bool batch_host_initialized = false;
 
 static int64
 now_ms(void)
@@ -194,6 +268,79 @@ valid_queue(const char *value)
     return true;
 }
 
+static EchooReceipt *
+alloc_receipt(void)
+{
+    EchooReceipt *receipt;
+    if (receipt_freelist)
+    {
+        receipt = receipt_freelist;
+        receipt_freelist = receipt->next;
+        --receipt_freelist_count;
+        memset(receipt, 0, sizeof(*receipt));
+        return receipt;
+    }
+    return calloc(1, sizeof(*receipt));
+}
+
+static void
+release_receipt(EchooReceipt *receipt)
+{
+    if (!receipt)
+        return;
+    if (receipt_freelist_count < ECHOO_RECEIPT_POOL_MAX)
+    {
+        receipt->next = receipt_freelist;
+        receipt_freelist = receipt;
+        ++receipt_freelist_count;
+    }
+    else
+    {
+        free(receipt);
+    }
+}
+
+static void
+drain_receipt_pool(void)
+{
+    while (receipt_freelist)
+    {
+        EchooReceipt *next = receipt_freelist->next;
+        free(receipt_freelist);
+        receipt_freelist = next;
+    }
+    receipt_freelist_count = 0;
+}
+
+static void
+link_append_receipt(EchooLink *link, EchooReceipt *receipt)
+{
+    receipt->prev = link->receipts_tail;
+    receipt->next = NULL;
+    if (link->receipts_tail)
+        link->receipts_tail->next = receipt;
+    else
+        link->receipts = receipt;
+    link->receipts_tail = receipt;
+    ++link->inflight;
+}
+
+static void
+link_remove_receipt(EchooLink *link, EchooReceipt *receipt)
+{
+    if (receipt->prev)
+        receipt->prev->next = receipt->next;
+    else
+        link->receipts = receipt->next;
+    if (receipt->next)
+        receipt->next->prev = receipt->prev;
+    else
+        link->receipts_tail = receipt->prev;
+    receipt->prev = NULL;
+    receipt->next = NULL;
+    --link->inflight;
+}
+
 static void
 connection_error(EchooConnection *connection, const char *name, const char *message)
 {
@@ -239,9 +386,11 @@ free_link(EchooConnection *connection, EchooLink *link)
     {
         EchooReceipt *next = receipt->next;
         pn_delivery_set_context(receipt->delivery, NULL);
-        free(receipt);
+        release_receipt(receipt);
         receipt = next;
     }
+    link->receipts = NULL;
+    link->receipts_tail = NULL;
     free_incoming(link);
     pn_link_set_context(link->link, NULL);
     free(link->queue);
@@ -256,10 +405,13 @@ free_connection(EchooConnection *connection)
 {
     while (connection->links)
         free_link(connection, connection->links);
+    cached_total_outgoing_bytes -= connection->cached_outgoing_bytes;
+    connection->cached_outgoing_bytes = 0;
     closesocket(connection->socket);
     pn_connection_driver_destroy(&connection->driver);
     free(connection);
     --connection_count;
+    waitset_dirty = true;
 }
 
 static size_t
@@ -273,6 +425,15 @@ outgoing_bytes(EchooConnection *connection)
     return size;
 }
 
+static void
+refresh_connection_outgoing(EchooConnection *connection)
+{
+    size_t current = outgoing_bytes(connection);
+    cached_total_outgoing_bytes -= connection->cached_outgoing_bytes;
+    connection->cached_outgoing_bytes = current;
+    cached_total_outgoing_bytes += current;
+}
+
 static size_t
 total_buffered_bytes(void)
 {
@@ -281,6 +442,12 @@ total_buffered_bytes(void)
     for (connection = connections; connection; connection = connection->next)
         size += outgoing_bytes(connection);
     return size;
+}
+
+static size_t
+total_buffered_bytes_fast(void)
+{
+    return inbound_bytes + cached_total_outgoing_bytes;
 }
 
 /* Only the AMQP worker calls this, after its enqueue transaction committed.
@@ -313,6 +480,237 @@ invalidate_empty_consumers(const char *queue)
      */
     if (invalidated)
         SetLatch(MyLatch);
+}
+
+static void
+wake_empty_consumers_for_queue(const char *queue)
+{
+    EchooConnection *connection;
+    bool woken = false;
+    for (connection = connections; connection; connection = connection->next)
+    {
+        EchooLink *consumer;
+        if (connection->failed || connection->closing_at)
+            continue;
+        for (consumer = connection->links; consumer; consumer = consumer->next)
+            if (!consumer->closed && pn_link_is_sender(consumer->link) &&
+                consumer->next_poll != 0 && strcmp(consumer->queue, queue) == 0)
+            {
+                consumer->next_poll = 0;
+                woken = true;
+            }
+    }
+    if (woken)
+        SetLatch(MyLatch);
+}
+
+static int
+target_publish_credit(void)
+{
+    int target = Min(max_inflight, ECHOO_PUB_MAX_CREDIT);
+    size_t buffered = total_buffered_bytes_fast();
+    size_t limit = (size_t) max_buffer_bytes;
+    if (target < 1)
+        target = 1;
+    if (buffered >= limit || limit - buffered < (size_t) echoo_max_message_bytes)
+        return 1;
+    if (limit - buffered < (size_t) echoo_max_message_bytes * 2)
+        return Min(target, 8);
+    return target;
+}
+
+static void
+refill_publish_credit(EchooLink *link)
+{
+    int target;
+    int current;
+    if (!link || link->closed || !pn_link_is_receiver(link->link))
+        return;
+    target = target_publish_credit();
+    current = pn_link_credit(link->link);
+    if (current < target)
+        pn_link_flow(link->link, target - current);
+    link->pub_refill_needed = false;
+}
+
+static void
+batch_host_init(EchooBatchHost *host)
+{
+    memset(host, 0, sizeof(*host));
+    echoo_batch_init(&host->batch);
+}
+
+static void
+batch_host_reset(EchooBatchHost *host)
+{
+    if (host->pub_arena_used > 0)
+    {
+        inbound_bytes -= host->pub_arena_used;
+        host->pub_arena_used = 0;
+    }
+    if (host->pub_arena_cap > ECHOO_PUB_ARENA_SHRINK_LIMIT)
+    {
+        free(host->pub_arena);
+        host->pub_arena = NULL;
+        host->pub_arena_cap = 0;
+    }
+    echoo_batch_reset(&host->batch);
+}
+
+static void
+batch_host_free(EchooBatchHost *host)
+{
+    if (host->pub_arena_used > 0)
+    {
+        inbound_bytes -= host->pub_arena_used;
+        host->pub_arena_used = 0;
+    }
+    free(host->pub_arena);
+    free(host->pub_meta);
+    free(host->settle_meta);
+    free(host->claim_meta);
+    echoo_batch_free(&host->batch);
+    memset(host, 0, sizeof(*host));
+}
+
+static bool
+batch_host_reserve_pub_arena(EchooBatchHost *host, size_t extra, size_t *offset_out)
+{
+    size_t needed;
+    if (extra > SIZE_MAX - host->pub_arena_used)
+        return false;
+    needed = host->pub_arena_used + extra;
+    if (needed > host->pub_arena_cap)
+    {
+        size_t new_cap = host->pub_arena_cap ? host->pub_arena_cap : (256 * 1024);
+        unsigned char *grown;
+        while (new_cap < needed)
+        {
+            if (new_cap > SIZE_MAX / 2)
+            {
+                new_cap = needed;
+                break;
+            }
+            new_cap *= 2;
+        }
+        grown = realloc(host->pub_arena, new_cap);
+        if (!grown)
+            return false;
+        host->pub_arena = grown;
+        host->pub_arena_cap = new_cap;
+    }
+    *offset_out = host->pub_arena_used;
+    host->pub_arena_used = needed;
+    inbound_bytes += extra;
+    return true;
+}
+
+static void
+batch_host_rollback_pub_arena(EchooBatchHost *host, size_t saved_used)
+{
+    if (host->pub_arena_used > saved_used)
+    {
+        inbound_bytes -= (host->pub_arena_used - saved_used);
+        host->pub_arena_used = saved_used;
+    }
+}
+
+static bool
+batch_host_push_publish(EchooBatchHost *host, EchooConnection *connection,
+                        EchooLink *link, pn_delivery_t *delivery,
+                        size_t body_offset, size_t body_size)
+{
+    EchooBatchPublish item;
+    int idx = host->batch.publish_count;
+    if (idx >= host->pub_meta_cap)
+    {
+        int new_cap = host->pub_meta_cap ? host->pub_meta_cap * 2 : 64;
+        EchooPubMeta *grown = realloc(host->pub_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return false;
+        host->pub_meta = grown;
+        host->pub_meta_cap = new_cap;
+    }
+    memset(&item, 0, sizeof(item));
+    item.queue = link->queue;
+    item.identity = connection->identity;
+    item.body = NULL; /* bound after pub_arena stops growing */
+    item.size = body_size;
+    item.fused_claim_idx = -1;
+    if (!echoo_batch_add_publish(&host->batch, &item))
+        return false;
+    host->pub_meta[idx].connection = connection;
+    host->pub_meta[idx].link = link;
+    host->pub_meta[idx].delivery = delivery;
+    host->pub_meta[idx].body_offset = body_offset;
+    host->pub_meta[idx].body_size = body_size;
+    ++connection->pending_batch_refs;
+    ++link->pending_batch_refs;
+    return true;
+}
+
+static bool
+batch_host_push_settle(EchooBatchHost *host, EchooConnection *connection,
+                       EchooLink *link, pn_delivery_t *delivery,
+                       EchooReceipt *receipt, uint64 remote_state,
+                       EchooOutcome outcome)
+{
+    EchooBatchSettle item;
+    int idx = host->batch.settle_count;
+    if (idx >= host->settle_meta_cap)
+    {
+        int new_cap = host->settle_meta_cap ? host->settle_meta_cap * 2 : 64;
+        EchooSettleMeta *grown = realloc(host->settle_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return false;
+        host->settle_meta = grown;
+        host->settle_meta_cap = new_cap;
+    }
+    memset(&item, 0, sizeof(item));
+    item.queue = link->queue;
+    item.identity = connection->identity;
+    item.owner = link->owner;
+    item.id = receipt->id;
+    item.generation = receipt->generation;
+    item.outcome = outcome;
+    item.claim_req_idx = -1;
+    if (!echoo_batch_add_settle(&host->batch, &item))
+        return false;
+    host->settle_meta[idx].connection = connection;
+    host->settle_meta[idx].link = link;
+    host->settle_meta[idx].delivery = delivery;
+    host->settle_meta[idx].receipt = receipt;
+    host->settle_meta[idx].remote_state = remote_state;
+    receipt->settling = true;
+    ++connection->pending_batch_refs;
+    ++link->pending_batch_refs;
+    ++link->pending_settle_count;
+    return true;
+}
+
+static int
+batch_host_push_claim(EchooBatchHost *host, EchooConnection *connection,
+                      EchooLink *link, const EchooBatchClaimReq *req)
+{
+    int idx;
+    if (host->batch.claim_req_count >= host->claim_meta_cap)
+    {
+        int new_cap = host->claim_meta_cap ? host->claim_meta_cap * 2 : 32;
+        EchooClaimMeta *grown = realloc(host->claim_meta, sizeof(*grown) * (size_t) new_cap);
+        if (!grown)
+            return -1;
+        host->claim_meta = grown;
+        host->claim_meta_cap = new_cap;
+    }
+    idx = echoo_batch_add_claim(&host->batch, req);
+    if (idx < 0)
+        return -1;
+    host->claim_meta[idx].connection = connection;
+    host->claim_meta[idx].link = link;
+    link->claim_req_idx = idx;
+    ++connection->pending_batch_refs;
+    ++link->pending_batch_refs;
+    return idx;
 }
 
 static void
@@ -400,10 +798,200 @@ receive_message(EchooConnection *connection, EchooLink *link, pn_delivery_t *del
 }
 
 static void
+collect_incoming_delivery(EchooConnection *connection, EchooLink *link, pn_delivery_t *delivery)
+{
+    size_t pending;
+    ssize_t received;
+    size_t buffered;
+    size_t saved_arena;
+    size_t body_offset;
+    size_t body_size;
+    unsigned char *dst;
+
+    if (link->closed || !pn_delivery_readable(delivery))
+        return;
+    if (pn_link_credit(link->link) < 0)
+    {
+        link_error(link, "amqp:link:transfer-limit-exceeded", "Publisher exceeded granted credit");
+        return;
+    }
+    if (pn_delivery_settled(delivery))
+    {
+        link_error(link, "amqp:precondition-failed", "Pre-settled publishing is not supported");
+        return;
+    }
+    if (pn_delivery_aborted(delivery))
+    {
+        link->incoming_size = 0;
+        if (link->incoming_capacity > ECHOO_INCOMING_REUSE_LIMIT)
+            free_incoming(link);
+        pn_delivery_settle(delivery);
+        link->pub_refill_needed = true;
+        return;
+    }
+
+    pending = pn_delivery_pending(delivery);
+    buffered = total_buffered_bytes_fast();
+    if (pending > (size_t) echoo_max_message_bytes - link->incoming_size ||
+        pending > (size_t) max_buffer_bytes - Min(buffered, (size_t) max_buffer_bytes))
+    {
+        free_incoming(link);
+        link_error(link, "amqp:resource-limit-exceeded", "Message or buffer limit exceeded");
+        return;
+    }
+
+    /* Fast path: complete single-frame message read directly into batch pub_arena. */
+    if (link->incoming_size == 0 && !pn_delivery_partial(delivery))
+    {
+        if (pending == 0)
+        {
+            pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(delivery));
+            pn_condition_set_name(condition, "amqp:decode-error");
+            pn_condition_set_description(condition, "Invalid encoded AMQP message");
+            pn_delivery_update(delivery, PN_REJECTED);
+            pn_delivery_settle(delivery);
+            link->pub_refill_needed = true;
+            return;
+        }
+        saved_arena = batch_host.pub_arena_used;
+        if (!batch_host_reserve_pub_arena(&batch_host, pending, &body_offset))
+        {
+            link_error(link, "amqp:resource-limit-exceeded", "Message allocation failed");
+            return;
+        }
+        dst = batch_host.pub_arena + body_offset;
+        received = pn_link_recv(link->link, (char *) dst, pending);
+        if (received < 0)
+        {
+            batch_host_rollback_pub_arena(&batch_host, saved_arena);
+            link_error(link, "amqp:internal-error", "Message read failed");
+            return;
+        }
+        if ((size_t) received < pending)
+        {
+            inbound_bytes -= (pending - (size_t) received);
+            batch_host.pub_arena_used = saved_arena + (size_t) received;
+        }
+        body_size = (size_t) received;
+        if (pn_delivery_partial(delivery) || pn_delivery_pending(delivery))
+        {
+            /* Rare short read: spill into link->incoming and wait for remainder. */
+            unsigned char *grown;
+            if (link->incoming_capacity < body_size)
+            {
+                grown = realloc(link->incoming, body_size);
+                if (!grown)
+                {
+                    batch_host_rollback_pub_arena(&batch_host, saved_arena);
+                    link_error(link, "amqp:resource-limit-exceeded", "Message allocation failed");
+                    return;
+                }
+                inbound_bytes -= link->incoming_capacity;
+                link->incoming = grown;
+                link->incoming_capacity = body_size;
+                inbound_bytes += link->incoming_capacity;
+            }
+            memcpy(link->incoming, batch_host.pub_arena + body_offset, body_size);
+            link->incoming_size = body_size;
+            batch_host_rollback_pub_arena(&batch_host, saved_arena);
+            return;
+        }
+        if (!echoo_message_valid(batch_host.pub_arena + body_offset, body_size))
+        {
+            pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(delivery));
+            batch_host_rollback_pub_arena(&batch_host, saved_arena);
+            pn_condition_set_name(condition, "amqp:decode-error");
+            pn_condition_set_description(condition, "Invalid encoded AMQP message");
+            pn_delivery_update(delivery, PN_REJECTED);
+            pn_delivery_settle(delivery);
+            link->pub_refill_needed = true;
+            return;
+        }
+        if (!batch_host_push_publish(&batch_host, connection, link, delivery,
+                                     body_offset, body_size))
+        {
+            batch_host_rollback_pub_arena(&batch_host, saved_arena);
+            link_error(link, "amqp:resource-limit-exceeded", "Batch allocation failed");
+            return;
+        }
+        pn_link_advance(link->link);
+        return;
+    }
+
+    /* Multi-frame path: accumulate into reusable link->incoming buffer. */
+    if (pending)
+    {
+        size_t needed = link->incoming_size + pending;
+        if (needed > link->incoming_capacity)
+        {
+            size_t new_cap = link->incoming_capacity ? link->incoming_capacity : 4096;
+            unsigned char *grown;
+            while (new_cap < needed)
+                new_cap *= 2;
+            if (new_cap > (size_t) echoo_max_message_bytes)
+                new_cap = needed;
+            grown = realloc(link->incoming, new_cap);
+            if (!grown)
+            {
+                link_error(link, "amqp:resource-limit-exceeded", "Message allocation failed");
+                return;
+            }
+            inbound_bytes -= link->incoming_capacity;
+            link->incoming = grown;
+            link->incoming_capacity = new_cap;
+            inbound_bytes += link->incoming_capacity;
+        }
+        received = pn_link_recv(link->link, (char *) link->incoming + link->incoming_size, pending);
+        if (received < 0)
+        {
+            link_error(link, "amqp:internal-error", "Message read failed");
+            return;
+        }
+        link->incoming_size += (size_t) received;
+    }
+    if (pn_delivery_partial(delivery) || pn_delivery_pending(delivery))
+        return;
+
+    body_size = link->incoming_size;
+    if (!echoo_message_valid(link->incoming, body_size))
+    {
+        pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(delivery));
+        pn_condition_set_name(condition, "amqp:decode-error");
+        pn_condition_set_description(condition, "Invalid encoded AMQP message");
+        pn_delivery_update(delivery, PN_REJECTED);
+        link->incoming_size = 0;
+        if (link->incoming_capacity > ECHOO_INCOMING_REUSE_LIMIT)
+            free_incoming(link);
+        pn_delivery_settle(delivery);
+        link->pub_refill_needed = true;
+        return;
+    }
+
+    saved_arena = batch_host.pub_arena_used;
+    if (!batch_host_reserve_pub_arena(&batch_host, body_size, &body_offset))
+    {
+        link_error(link, "amqp:resource-limit-exceeded", "Message allocation failed");
+        return;
+    }
+    memcpy(batch_host.pub_arena + body_offset, link->incoming, body_size);
+    link->incoming_size = 0;
+    if (link->incoming_capacity > ECHOO_INCOMING_REUSE_LIMIT)
+        free_incoming(link);
+
+    if (!batch_host_push_publish(&batch_host, connection, link, delivery,
+                                 body_offset, body_size))
+    {
+        batch_host_rollback_pub_arena(&batch_host, saved_arena);
+        link_error(link, "amqp:resource-limit-exceeded", "Batch allocation failed");
+        return;
+    }
+    pn_link_advance(link->link);
+}
+
+static void
 settle_message(EchooConnection *connection, EchooLink *link, pn_delivery_t *delivery)
 {
     EchooReceipt *receipt = pn_delivery_get_context(delivery);
-    EchooReceipt **cursor;
     const char *outcome = NULL;
     uint64 state;
     if (!receipt || link->closed || !pn_delivery_updated(delivery))
@@ -434,14 +1022,39 @@ settle_message(EchooConnection *connection, EchooLink *link, pn_delivery_t *deli
      * flush; FIRST is also accepted, but lost acknowledgements can redeliver. */
     pn_delivery_update(delivery, state);
     pn_delivery_set_context(delivery, NULL);
-    cursor = &link->receipts;
-    while (*cursor && *cursor != receipt)
-        cursor = &(*cursor)->next;
-    if (*cursor)
-        *cursor = receipt->next;
-    --link->inflight;
-    free(receipt);
+    link_remove_receipt(link, receipt);
+    release_receipt(receipt);
     pn_delivery_settle(delivery);
+}
+
+static void
+collect_settlement(EchooConnection *connection, EchooLink *link, pn_delivery_t *delivery)
+{
+    EchooReceipt *receipt = pn_delivery_get_context(delivery);
+    EchooOutcome outcome;
+    uint64 state;
+    if (!receipt || receipt->settling || link->closed || !pn_delivery_updated(delivery))
+        return;
+    state = pn_delivery_remote_state(delivery);
+    switch (state)
+    {
+        case PN_ACCEPTED: outcome = ECHOO_OUTCOME_ACCEPTED; break;
+        case PN_REJECTED: outcome = ECHOO_OUTCOME_REJECTED; break;
+        case PN_RELEASED: outcome = ECHOO_OUTCOME_RELEASED; break;
+        case PN_MODIFIED: outcome = ECHOO_OUTCOME_MODIFIED; break;
+        case 0:
+            if (pn_delivery_settled(delivery))
+                link_error(link, "amqp:precondition-failed", "Settlement requires an explicit outcome");
+            pn_delivery_clear(delivery);
+            return;
+        default:
+            link_error(link, "amqp:not-implemented", "Transactional and non-terminal outcomes are not supported");
+            return;
+    }
+    pn_delivery_clear(delivery);
+    if (!batch_host_push_settle(&batch_host, connection, link, delivery,
+                                receipt, state, outcome))
+        link_error(link, "amqp:resource-limit-exceeded", "Settlement batch allocation failed");
 }
 
 static void
@@ -493,6 +1106,7 @@ open_link(EchooConnection *connection, pn_link_t *pnlink)
     link->owner.data[6] = (link->owner.data[6] & 0x0f) | 0x40;
     link->owner.data[8] = (link->owner.data[8] & 0x3f) | 0x80;
     link->link = pnlink;
+    link->claim_req_idx = -1;
     link->next = connection->links;
     connection->links = link;
     ++connection->link_count;
@@ -504,7 +1118,18 @@ open_link(EchooConnection *connection, pn_link_t *pnlink)
     pn_link_set_max_message_size(pnlink, echoo_max_message_bytes);
     pn_link_open(pnlink);
     if (publishing)
-        pn_link_flow(pnlink, 1);
+        pn_link_flow(pnlink, batch_mode_enabled ? target_publish_credit() : 1);
+}
+
+static void
+defer_session_close(EchooConnection *connection, pn_session_t *session)
+{
+    int i;
+    for (i = 0; i < connection->deferred_session_count; ++i)
+        if (connection->deferred_sessions[i] == session)
+            return;
+    if (connection->deferred_session_count < ECHOO_MAX_SESSIONS)
+        connection->deferred_sessions[connection->deferred_session_count++] = session;
 }
 
 static void
@@ -538,8 +1163,9 @@ process_event(EchooConnection *connection, pn_event_t *event)
                 connection_error(connection, "amqp:resource-limit-exceeded", "Connection authentication or session limit failed");
                 break;
             }
-            pn_session_set_incoming_capacity(pn_event_session(event), ECHOO_FRAME_BYTES * 2);
-            pn_session_set_outgoing_window(pn_event_session(event), 16);
+            pn_session_set_incoming_capacity(pn_event_session(event),
+                                             Min((size_t) max_buffer_bytes, (size_t) ECHOO_SESSION_INCOMING_CAP));
+            pn_session_set_outgoing_window(pn_event_session(event), ECHOO_SESSION_OUTGOING_WINDOW);
             pn_session_open(pn_event_session(event));
             break;
         case PN_LINK_REMOTE_OPEN:
@@ -550,30 +1176,74 @@ process_event(EchooConnection *connection, pn_event_t *event)
             if (link && connection->authenticated && !connection->closing_at)
             {
                 if (pn_link_is_receiver(pnlink))
-                    receive_message(connection, link, pn_event_delivery(event));
+                {
+                    if (batch_mode_enabled)
+                        collect_incoming_delivery(connection, link, pn_event_delivery(event));
+                    else
+                        receive_message(connection, link, pn_event_delivery(event));
+                }
                 else
-                    settle_message(connection, link, pn_event_delivery(event));
+                {
+                    if (batch_mode_enabled)
+                        collect_settlement(connection, link, pn_event_delivery(event));
+                    else
+                        settle_message(connection, link, pn_event_delivery(event));
+                }
             }
             break;
         case PN_LINK_REMOTE_CLOSE:
         case PN_LINK_REMOTE_DETACH:
             pn_link_close(pnlink);
-            if (link) free_link(connection, link);
-            pn_link_free(pnlink);
+            if (link && link->pending_batch_refs > 0)
+            {
+                link->closed = true;
+                link->remote_detached = true;
+            }
+            else
+            {
+                if (link) free_link(connection, link);
+                pn_link_free(pnlink);
+            }
             break;
         case PN_SESSION_REMOTE_CLOSE:
         {
+            pn_session_t *session = pn_event_session(event);
             EchooLink *item = connection->links;
+            bool has_refs = false;
             while (item)
             {
-                EchooLink *next = item->next;
-                if (pn_link_session(item->link) == pn_event_session(event))
-                    free_link(connection, item);
-                item = next;
+                if (pn_link_session(item->link) == session && item->pending_batch_refs > 0)
+                {
+                    has_refs = true;
+                    break;
+                }
+                item = item->next;
             }
-            pn_session_close(pn_event_session(event));
-            pn_session_free(pn_event_session(event));
-            if (connection->session_count > 0) --connection->session_count;
+            if (has_refs)
+            {
+                for (item = connection->links; item; item = item->next)
+                    if (pn_link_session(item->link) == session)
+                    {
+                        item->closed = true;
+                        item->remote_detached = true;
+                    }
+                pn_session_close(session);
+                defer_session_close(connection, session);
+            }
+            else
+            {
+                item = connection->links;
+                while (item)
+                {
+                    EchooLink *next = item->next;
+                    if (pn_link_session(item->link) == session)
+                        free_link(connection, item);
+                    item = next;
+                }
+                pn_session_close(session);
+                pn_session_free(session);
+                if (connection->session_count > 0) --connection->session_count;
+            }
             break;
         }
         case PN_CONNECTION_REMOTE_CLOSE:
@@ -631,7 +1301,7 @@ pump_sender(EchooConnection *connection, EchooLink *link, int64 now)
         link_error(link, "amqp:link:message-size-exceeded", "Stored message exceeds receiver's maximum");
         return;
     }
-    receipt = calloc(1, sizeof(*receipt));
+    receipt = alloc_receipt();
     if (!receipt)
     {
         free(message.body);
@@ -642,7 +1312,7 @@ pump_sender(EchooConnection *connection, EchooLink *link, int64 now)
     receipt->delivery = pn_delivery(link->link, pn_dtag(tag, tag_size));
     if (!receipt->delivery)
     {
-        free(receipt);
+        release_receipt(receipt);
         free(message.body);
         link_error(link, "amqp:resource-limit-exceeded", "Delivery allocation failed");
         return;
@@ -650,9 +1320,7 @@ pump_sender(EchooConnection *connection, EchooLink *link, int64 now)
     receipt->id = message.id;
     receipt->generation = message.generation;
     receipt->deadline = now + (int64) visibility_seconds * 1000;
-    receipt->next = link->receipts;
-    link->receipts = receipt;
-    ++link->inflight;
+    link_append_receipt(link, receipt);
     pn_delivery_set_context(receipt->delivery, receipt);
     sent = pn_link_send(link->link, (const char *) message.body, message.size);
     free(message.body);
@@ -666,6 +1334,460 @@ pump_sender(EchooConnection *connection, EchooLink *link, int64 now)
 }
 
 static bool
+batch_has_activity_for_queue(const EchooBatchHost *host, const char *queue)
+{
+    int i;
+    for (i = 0; i < host->batch.publish_count; ++i)
+        if (strcmp(host->batch.publishes[i].queue, queue) == 0)
+            return true;
+    for (i = 0; i < host->batch.settle_count; ++i)
+        if ((host->batch.settles[i].outcome == ECHOO_OUTCOME_RELEASED ||
+             host->batch.settles[i].outcome == ECHOO_OUTCOME_MODIFIED) &&
+            strcmp(host->batch.settles[i].queue, queue) == 0)
+            return true;
+    return false;
+}
+
+static void
+collect_sender_claims(EchooBatchHost *host, int64 now)
+{
+    EchooConnection *connection;
+    size_t global_buffered = total_buffered_bytes_fast();
+    size_t max_buf = (size_t) max_buffer_bytes;
+    size_t msg_limit = (size_t) echoo_max_message_bytes;
+    bool global_ok = (max_buf >= msg_limit && global_buffered <= max_buf - msg_limit);
+    int i;
+
+    host->batch.global_bytes_budget = global_ok ? (max_buf - global_buffered) : 0;
+
+    for (connection = connections; connection; connection = connection->next)
+    {
+        EchooLink *link;
+        size_t conn_out;
+        size_t conn_budget;
+        if (connection->failed || connection->closing_at || !connection->authenticated)
+            continue;
+        conn_out = connection->cached_outgoing_bytes;
+        conn_budget = (conn_out < msg_limit) ? (msg_limit - conn_out) : 0;
+        for (link = connection->links; link; link = link->next)
+        {
+            int credit;
+            int potential_avail;
+            int max_count;
+            EchooBatchClaimReq req;
+
+            link->claim_req_idx = -1;
+            if (link->closed || !pn_link_is_sender(link->link))
+                continue;
+            /* Receipts are appended in FIFO order with fixed visibility_seconds,
+             * so link->receipts is always the earliest-expiring delivery. */
+            if (link->receipts && now >= link->receipts->deadline)
+            {
+                link_error(link, "amqp:resource-limit-exceeded", "Delivery lease expired; reconnect to receive again");
+                continue;
+            }
+            if (!global_ok || conn_budget == 0)
+                continue;
+            credit = pn_link_credit(link->link);
+            if (credit <= 0)
+                continue;
+            potential_avail = (max_inflight - link->inflight) + link->pending_settle_count;
+            if (potential_avail <= 0)
+                continue;
+            if (now < link->next_poll)
+            {
+                if (!batch_has_activity_for_queue(host, link->queue))
+                    continue;
+                link->next_poll = 0;
+            }
+            max_count = Min(credit, potential_avail);
+            if (max_count > ECHOO_BATCH_MAX_CLAIM_PER_LINK)
+                max_count = ECHOO_BATCH_MAX_CLAIM_PER_LINK;
+            memset(&req, 0, sizeof(req));
+            req.queue = link->queue;
+            req.identity = connection->identity;
+            req.owner = link->owner;
+            req.visibility_seconds = visibility_seconds;
+            req.link_inflight = link->inflight;
+            req.max_inflight = max_inflight;
+            req.credit = credit;
+            req.max_count = max_count;
+            req.max_bytes_budget = conn_budget;
+            req.remote_max_bytes = pn_link_remote_max_message_size(link->link);
+            batch_host_push_claim(host, connection, link, &req);
+        }
+    }
+
+    /* Link each pending settle to its consumer's claim request so freed slots
+     * can be reused immediately in the same transaction. */
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooLink *link = host->settle_meta[i].link;
+        if (link && link->claim_req_idx >= 0)
+            host->batch.settles[i].claim_req_idx = link->claim_req_idx;
+    }
+}
+
+static void
+send_claimed_delivery(EchooConnection *connection, EchooLink *link,
+                      int64 id, int64 generation,
+                      const unsigned char *body, size_t size,
+                      bool size_exceeded, int64 now)
+{
+    uint64 remote_max;
+    EchooReceipt *receipt;
+    char tag[48];
+    int tag_size;
+    ssize_t sent;
+
+    if (link->closed || connection->failed)
+        return;
+    remote_max = pn_link_remote_max_message_size(link->link);
+    if (size_exceeded || (remote_max && size > remote_max))
+    {
+        link_error(link, "amqp:link:message-size-exceeded", "Stored message exceeds receiver's maximum");
+        return;
+    }
+    receipt = alloc_receipt();
+    if (!receipt)
+    {
+        link_error(link, "amqp:resource-limit-exceeded", "Receipt allocation failed");
+        return;
+    }
+    tag_size = snprintf(tag, sizeof(tag), INT64_FORMAT ":" INT64_FORMAT, id, generation);
+    receipt->delivery = pn_delivery(link->link, pn_dtag(tag, tag_size));
+    if (!receipt->delivery)
+    {
+        release_receipt(receipt);
+        link_error(link, "amqp:resource-limit-exceeded", "Delivery allocation failed");
+        return;
+    }
+    receipt->id = id;
+    receipt->generation = generation;
+    receipt->deadline = now + (int64) visibility_seconds * 1000;
+    link_append_receipt(link, receipt);
+    pn_delivery_set_context(receipt->delivery, receipt);
+    sent = pn_link_send(link->link, (const char *) body, size);
+    if (sent < 0 || (size_t) sent != size)
+    {
+        link_error(link, "amqp:internal-error", "Message transfer could not be buffered");
+        return;
+    }
+    pn_link_advance(link->link);
+    link->next_poll = 0;
+}
+
+static const char *
+outcome_to_str(EchooOutcome outcome)
+{
+    switch (outcome)
+    {
+        case ECHOO_OUTCOME_ACCEPTED: return "accepted";
+        case ECHOO_OUTCOME_RELEASED: return "released";
+        case ECHOO_OUTCOME_REJECTED: return "rejected";
+        case ECHOO_OUTCOME_MODIFIED: return "modified";
+        default: return "rejected";
+    }
+}
+
+static void
+dispatch_batch_committed(EchooBatchHost *host, int64 now)
+{
+    int i;
+
+    /* 1. Dispatch settlements first so inflight counts and receipts are updated
+     *    before new deliveries are appended to the same link. */
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooBatchSettle *s = &host->batch.settles[i];
+        EchooSettleMeta *meta = &host->settle_meta[i];
+        EchooLink *link = meta->link;
+        EchooConnection *conn = meta->connection;
+        EchooReceipt *receipt = meta->receipt;
+
+        if (s->applied)
+        {
+            if (!link->closed && !conn->failed)
+            {
+                pn_delivery_update(meta->delivery, meta->remote_state);
+                pn_delivery_settle(meta->delivery);
+            }
+            pn_delivery_set_context(meta->delivery, NULL);
+            link_remove_receipt(link, receipt);
+            release_receipt(receipt);
+        }
+        else
+        {
+            receipt->settling = false;
+            if (!link->closed && !conn->failed)
+                link_error(link, "amqp:precondition-failed", "Receipt expired or settlement was not committed");
+        }
+    }
+
+    /* 2. Dispatch publishes (PN_ACCEPTED / PN_REJECTED) and wake non-fused queues. */
+    for (i = 0; i < host->batch.publish_count; ++i)
+    {
+        EchooBatchPublish *p = &host->batch.publishes[i];
+        EchooPubMeta *meta = &host->pub_meta[i];
+        EchooLink *link = meta->link;
+        EchooConnection *conn = meta->connection;
+
+        if (p->accepted)
+        {
+            if (p->fused_claim_idx < 0)
+                wake_empty_consumers_for_queue(p->queue);
+            if (!link->closed && !conn->failed)
+            {
+                pn_delivery_update(meta->delivery, PN_ACCEPTED);
+                pn_delivery_settle(meta->delivery);
+                link->pub_refill_needed = true;
+            }
+        }
+        else
+        {
+            if (!link->closed && !conn->failed)
+            {
+                pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(meta->delivery));
+                pn_condition_set_name(condition, "amqp:resource-limit-exceeded");
+                pn_condition_set_description(condition, "Queue rejected the publish; retry after checking authorization and capacity");
+                pn_delivery_update(meta->delivery, PN_REJECTED);
+                pn_delivery_settle(meta->delivery);
+                link->pub_refill_needed = true;
+            }
+        }
+    }
+
+    /* 3. Dispatch claimed and Publish-and-Claim fused deliveries. */
+    for (i = 0; i < host->batch.claimed_count; ++i)
+    {
+        EchooBatchClaimedMsg *msg = &host->batch.claimed[i];
+        EchooClaimMeta *cmeta = &host->claim_meta[msg->req_index];
+        send_claimed_delivery(cmeta->connection, cmeta->link,
+                              msg->id, msg->generation,
+                              msg->body, msg->size,
+                              msg->size_exceeded, now);
+    }
+
+    /* 4. Update claim link states (empty poll backoff, drain, auth failure). */
+    for (i = 0; i < host->batch.claim_req_count; ++i)
+    {
+        EchooBatchClaimReq *req = &host->batch.claims[i];
+        EchooClaimMeta *cmeta = &host->claim_meta[i];
+        EchooLink *link = cmeta->link;
+        EchooConnection *conn = cmeta->connection;
+        if (link->closed || conn->failed)
+            continue;
+        if (req->auth_failed)
+        {
+            link_error(link, "amqp:internal-error", "Queue claim failed");
+            continue;
+        }
+        if (req->hit_empty)
+        {
+            link->next_poll = now + poll_interval_ms;
+            if (pn_link_get_drain(link->link))
+                pn_link_drained(link->link);
+        }
+    }
+}
+
+static void
+dispatch_batch_fallback(EchooBatchHost *host, int64 now)
+{
+    int total_ops = host->batch.publish_count + host->batch.settle_count + host->batch.claim_req_count;
+    int i;
+
+    /* Single-operation abort (e.g. lock_timeout 55P03 or commit-fault hook):
+     * avoid re-running the exact same failing transaction a second time. */
+    if (total_ops == 1)
+    {
+        if (host->batch.settle_count == 1)
+        {
+            EchooSettleMeta *meta = &host->settle_meta[0];
+            meta->receipt->settling = false;
+            if (!meta->link->closed && !meta->connection->failed)
+                link_error(meta->link, "amqp:precondition-failed", "Receipt expired or settlement was not committed");
+        }
+        else if (host->batch.publish_count == 1)
+        {
+            EchooPubMeta *meta = &host->pub_meta[0];
+            if (!meta->link->closed && !meta->connection->failed)
+            {
+                pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(meta->delivery));
+                pn_condition_set_name(condition, "amqp:resource-limit-exceeded");
+                pn_condition_set_description(condition, "Queue rejected the publish; retry after checking authorization and capacity");
+                pn_delivery_update(meta->delivery, PN_REJECTED);
+                pn_delivery_settle(meta->delivery);
+                meta->link->pub_refill_needed = true;
+            }
+        }
+        else if (host->batch.claim_req_count == 1)
+        {
+            EchooClaimMeta *cmeta = &host->claim_meta[0];
+            if (!cmeta->link->closed && !cmeta->connection->failed)
+                link_error(cmeta->link, "amqp:internal-error", "Queue claim failed");
+        }
+        return;
+    }
+
+    /* Multi-operation batch aborted: isolate per-item using single-tx fallback. */
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        EchooBatchSettle *s = &host->batch.settles[i];
+        EchooSettleMeta *meta = &host->settle_meta[i];
+        EchooLink *link = meta->link;
+        EchooConnection *conn = meta->connection;
+        EchooReceipt *receipt = meta->receipt;
+        if (echoo_db_settle(s->queue, s->identity, &s->owner,
+                            s->id, s->generation, outcome_to_str(s->outcome)))
+        {
+            if (!link->closed && !conn->failed)
+            {
+                pn_delivery_update(meta->delivery, meta->remote_state);
+                pn_delivery_settle(meta->delivery);
+            }
+            pn_delivery_set_context(meta->delivery, NULL);
+            link_remove_receipt(link, receipt);
+            release_receipt(receipt);
+        }
+        else
+        {
+            receipt->settling = false;
+            if (!link->closed && !conn->failed)
+                link_error(link, "amqp:precondition-failed", "Receipt expired or settlement was not committed");
+        }
+    }
+
+    for (i = 0; i < host->batch.publish_count; ++i)
+    {
+        EchooBatchPublish *p = &host->batch.publishes[i];
+        EchooPubMeta *meta = &host->pub_meta[i];
+        EchooLink *link = meta->link;
+        EchooConnection *conn = meta->connection;
+        if (echoo_db_publish(p->queue, p->identity, p->body, p->size))
+        {
+            wake_empty_consumers_for_queue(p->queue);
+            if (!link->closed && !conn->failed)
+            {
+                pn_delivery_update(meta->delivery, PN_ACCEPTED);
+                pn_delivery_settle(meta->delivery);
+                link->pub_refill_needed = true;
+            }
+        }
+        else if (!link->closed && !conn->failed)
+        {
+            pn_condition_t *condition = pn_disposition_condition(pn_delivery_local(meta->delivery));
+            pn_condition_set_name(condition, "amqp:resource-limit-exceeded");
+            pn_condition_set_description(condition, "Queue rejected the publish; retry after checking authorization and capacity");
+            pn_delivery_update(meta->delivery, PN_REJECTED);
+            pn_delivery_settle(meta->delivery);
+            link->pub_refill_needed = true;
+        }
+    }
+
+    for (i = 0; i < host->batch.claim_req_count; ++i)
+    {
+        EchooClaimMeta *cmeta = &host->claim_meta[i];
+        EchooLink *link = cmeta->link;
+        EchooConnection *conn = cmeta->connection;
+        EchooMessage message;
+        int res;
+        if (link->closed || conn->failed || pn_link_credit(link->link) <= 0 ||
+            link->inflight >= max_inflight)
+            continue;
+        res = echoo_db_claim(link->queue, conn->identity, &link->owner,
+                             visibility_seconds, &message);
+        if (res < 0)
+        {
+            link_error(link, "amqp:internal-error", "Queue claim failed");
+        }
+        else if (res == 0)
+        {
+            link->next_poll = now + poll_interval_ms;
+            if (pn_link_get_drain(link->link))
+                pn_link_drained(link->link);
+        }
+        else
+        {
+            send_claimed_delivery(conn, link, message.id, message.generation,
+                                  message.body, message.size, false, now);
+            free(message.body);
+        }
+    }
+}
+
+static void
+release_batch_refs_and_deferred(EchooBatchHost *host)
+{
+    int i;
+    EchooConnection *connection;
+
+    for (i = 0; i < host->batch.publish_count; ++i)
+    {
+        --host->pub_meta[i].connection->pending_batch_refs;
+        --host->pub_meta[i].link->pending_batch_refs;
+    }
+    for (i = 0; i < host->batch.settle_count; ++i)
+    {
+        --host->settle_meta[i].connection->pending_batch_refs;
+        --host->settle_meta[i].link->pending_batch_refs;
+        --host->settle_meta[i].link->pending_settle_count;
+    }
+    for (i = 0; i < host->batch.claim_req_count; ++i)
+    {
+        --host->claim_meta[i].connection->pending_batch_refs;
+        --host->claim_meta[i].link->pending_batch_refs;
+        host->claim_meta[i].link->claim_req_idx = -1;
+    }
+
+    for (connection = connections; connection; connection = connection->next)
+    {
+        EchooLink *link = connection->links;
+        while (link)
+        {
+            EchooLink *next = link->next;
+            if (link->remote_detached && link->pending_batch_refs == 0)
+            {
+                pn_link_t *pnlink = link->link;
+                free_link(connection, link);
+                pn_link_free(pnlink);
+            }
+            link = next;
+        }
+        for (i = 0; i < connection->deferred_session_count; ++i)
+        {
+            pn_session_t *session = connection->deferred_sessions[i];
+            pn_session_free(session);
+            if (connection->session_count > 0)
+                --connection->session_count;
+        }
+        connection->deferred_session_count = 0;
+    }
+}
+
+static void
+execute_and_dispatch_batch(EchooBatchHost *host, int64 now)
+{
+    int i;
+    if (host->batch.publish_count == 0 &&
+        host->batch.settle_count == 0 &&
+        host->batch.claim_req_count == 0)
+        return;
+
+    /* Bind stable publish body pointers now that pub_arena will not reallocate. */
+    for (i = 0; i < host->batch.publish_count; ++i)
+        host->batch.publishes[i].body = host->pub_arena + host->pub_meta[i].body_offset;
+
+    if (echoo_db_execute_batch(&host->batch))
+        dispatch_batch_committed(host, now);
+    else
+        dispatch_batch_fallback(host, now);
+
+    release_batch_refs_and_deferred(host);
+    batch_host_reset(host);
+}
+
+static bool
 would_block(void)
 {
 #ifdef WIN32
@@ -674,31 +1796,91 @@ would_block(void)
     return errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR;
 }
 
-static void
-service_io(EchooConnection *connection, uint32 events)
+static bool
+drain_connection_read(EchooConnection *connection)
 {
-    int size;
-    if (events & WL_SOCKET_READABLE)
+    size_t total_read = 0;
+    while (total_read < (size_t) ECHOO_READ_BUDGET_PER_TURN && !connection->failed)
     {
         pn_rwbytes_t buffer = pn_connection_driver_read_buffer(&connection->driver);
-        if (buffer.size)
+        int to_read;
+        int size;
+        if (!buffer.size)
+            break;
+        to_read = (int) Min(buffer.size, (size_t) ECHOO_READ_BUDGET_PER_TURN - total_read);
+        if (to_read > ECHOO_IO_PER_TURN)
+            to_read = ECHOO_IO_PER_TURN;
+        size = recv(connection->socket, buffer.start, to_read, 0);
+        if (size > 0)
         {
-            size = recv(connection->socket, buffer.start, (int) Min(buffer.size, (size_t) ECHOO_IO_PER_TURN), 0);
-            if (size > 0) pn_connection_driver_read_done(&connection->driver, size);
-            else if (size == 0) pn_connection_driver_read_close(&connection->driver);
-            else if (!would_block()) connection->failed = true;
+            pn_connection_driver_read_done(&connection->driver, (size_t) size);
+            total_read += (size_t) size;
+            if (size < to_read)
+                break;
+        }
+        else if (size == 0)
+        {
+            pn_connection_driver_read_close(&connection->driver);
+            break;
+        }
+        else
+        {
+            if (!would_block())
+                connection->failed = true;
+            break;
         }
     }
-    if (events & WL_SOCKET_WRITEABLE)
+    return total_read >= (size_t) ECHOO_READ_BUDGET_PER_TURN;
+}
+
+static bool
+flush_connection_write(EchooConnection *connection)
+{
+    size_t total_written = 0;
+    while (total_written < (size_t) ECHOO_WRITE_BUDGET_PER_TURN && !connection->failed)
     {
         pn_bytes_t buffer = pn_connection_driver_write_buffer(&connection->driver);
-        if (buffer.size)
+        int to_write;
+        int size;
+        if (!buffer.size)
+            break;
+        to_write = (int) Min(buffer.size, (size_t) ECHOO_WRITE_BUDGET_PER_TURN - total_written);
+        if (to_write > ECHOO_IO_PER_TURN)
+            to_write = ECHOO_IO_PER_TURN;
+        size = send(connection->socket, buffer.start, to_write, 0);
+        if (size > 0)
         {
-            size = send(connection->socket, buffer.start, (int) Min(buffer.size, (size_t) ECHOO_IO_PER_TURN), 0);
-            if (size > 0) pn_connection_driver_write_done(&connection->driver, size);
-            else if (size < 0 && !would_block()) connection->failed = true;
+            pn_connection_driver_write_done(&connection->driver, (size_t) size);
+            total_written += (size_t) size;
+            if (size < to_write)
+                break;
+        }
+        else if (size < 0)
+        {
+            if (!would_block())
+                connection->failed = true;
+            break;
+        }
+        else
+        {
+            break;
         }
     }
+    refresh_connection_outgoing(connection);
+    return total_written >= (size_t) ECHOO_WRITE_BUDGET_PER_TURN &&
+           !connection->failed &&
+           pn_connection_driver_write_buffer(&connection->driver).size > 0;
+}
+
+static bool
+service_io(EchooConnection *connection, uint32 events)
+{
+    bool more = false;
+    if (events & WL_SOCKET_READABLE)
+        more |= drain_connection_read(connection);
+    if (events & WL_SOCKET_WRITEABLE)
+        more |= flush_connection_write(connection);
+    return more;
 }
 
 /* AMQP is a duplex request/disposition protocol. Avoid holding small TLS
@@ -743,6 +1925,7 @@ accept_connections(pgsocket listener)
         }
         connection->socket = socket_fd;
         connection->created_at = now_ms();
+        connection->wait_pos = -1;
         if (pn_connection_driver_init(&connection->driver, NULL, NULL) != 0)
         {
             closesocket(socket_fd);
@@ -768,6 +1951,7 @@ accept_connections(pgsocket listener)
         connection->next = connections;
         connections = connection;
         ++connection_count;
+        waitset_dirty = true;
     }
 }
 
@@ -824,11 +2008,84 @@ initialize_tls(void)
                         errhint("Use a Proton OpenSSL build, PEM files, and a dedicated client CA. No plaintext fallback exists.")));
 }
 
+static uint32
+compute_connection_wait_flags(EchooConnection *connection)
+{
+    uint32 flags = 0;
+    if (!pn_connection_driver_read_closed(&connection->driver) &&
+        !pn_connection_driver_has_event(&connection->driver) &&
+        pn_connection_driver_read_buffer(&connection->driver).size)
+        flags |= WL_SOCKET_READABLE;
+    if (pn_connection_driver_write_buffer(&connection->driver).size)
+        flags |= WL_SOCKET_WRITEABLE;
+    return flags;
+}
+
+static WaitEventSet *
+sync_waitset(WaitEventSet *waitset, pgsocket listener)
+{
+    EchooConnection *connection;
+
+    if (!waitset)
+        waitset_dirty = true;
+
+    if (!waitset_dirty)
+    {
+        for (connection = connections; connection; connection = connection->next)
+        {
+            uint32 flags = compute_connection_wait_flags(connection);
+            if ((flags == 0) != (connection->wait_pos < 0))
+            {
+                waitset_dirty = true;
+                break;
+            }
+            if (flags != connection->wait_flags && connection->wait_pos >= 0)
+            {
+                ModifyWaitEvent(waitset, connection->wait_pos, flags, NULL);
+                connection->wait_flags = flags;
+            }
+        }
+    }
+
+    if (waitset_dirty)
+    {
+        if (waitset)
+            FreeWaitEventSet(waitset);
+#if PG_VERSION_NUM >= 170000
+        waitset = CreateWaitEventSet(NULL, max_connections + 3);
+#else
+        waitset = CreateWaitEventSet(TopMemoryContext, max_connections + 3);
+#endif
+        AddWaitEventToSet(waitset, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+        AddWaitEventToSet(waitset, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
+        AddWaitEventToSet(waitset, WL_SOCKET_ACCEPT, listener, NULL, NULL);
+        for (connection = connections; connection; connection = connection->next)
+        {
+            uint32 flags = compute_connection_wait_flags(connection);
+            if (flags)
+            {
+                connection->wait_pos = AddWaitEventToSet(waitset, flags, connection->socket, NULL, connection);
+                connection->wait_flags = flags;
+            }
+            else
+            {
+                connection->wait_pos = -1;
+                connection->wait_flags = 0;
+            }
+        }
+        waitset_dirty = false;
+    }
+
+    return waitset;
+}
+
 void
 echoo_pgmq_main(Datum main_arg)
 {
     pgsocket listener;
     WaitEvent *events;
+    WaitEventSet *waitset = NULL;
+    bool io_more = false;
     (void) main_arg;
     pqsignal(SIGTERM, signal_stop);
     pqsignal(SIGHUP, signal_reload);
@@ -848,6 +2105,9 @@ echoo_pgmq_main(Datum main_arg)
      * no password and reject this role explicitly in pg_hba.conf. */
     BackgroundWorkerInitializeConnection(database, worker_role, 0);
 #endif
+    echoo_storage_init_session();
+    batch_host_init(&batch_host);
+    batch_host_initialized = true;
     initialize_tls();
 #ifdef WIN32
     /* PG's Winsock wrappers otherwise emulate blocking even on an OS
@@ -855,16 +2115,17 @@ echoo_pgmq_main(Datum main_arg)
     pgwin32_noblock = 1;
 #endif
     listener = create_listener();
-    events = palloc0(sizeof(*events) * (max_connections + 2));
+    events = MemoryContextAllocZero(TopMemoryContext, sizeof(*events) * (max_connections + 2));
     ereport(LOG, (errmsg("echoo_pgmq: AMQP 1.0 mutual-TLS listener started on %s:%d", listen_address, port)));
     while (!stop_requested)
     {
         EchooConnection **cursor;
         EchooConnection *connection;
-        WaitEventSet *waitset;
         int64 now = now_ms();
         long timeout = poll_interval_ms;
         int count, i;
+        bool batch_capped = false;
+
         ResetLatch(MyLatch);
         CHECK_FOR_INTERRUPTS();
         if (reload_requested)
@@ -872,71 +2133,157 @@ echoo_pgmq_main(Datum main_arg)
             reload_requested = false;
             ProcessConfigFile(PGC_SIGHUP);
         }
+
+        if (io_more)
+        {
+            timeout = 0;
+            io_more = false;
+        }
+
+        /* Phase 1a: Drive Proton events across all connections and collect
+         * publishes/settlements into the current micro-batch. Per-connection
+         * caps ensure publishers and consumers on separate connections share
+         * every batch fairly so Publish-and-Claim fusion stays active. */
         cursor = &connections;
         while ((connection = *cursor) != NULL)
         {
             pn_event_t *event;
-            EchooLink *link;
             int handled = 0;
-            while (handled++ < ECHOO_EVENTS_PER_TURN &&
+            int start_pubs = batch_host.batch.publish_count;
+            int start_settles = batch_host.batch.settle_count;
+            while (handled < ECHOO_EVENTS_PER_TURN &&
+                   (!batch_mode_enabled ||
+                    ((batch_host.batch.publish_count - start_pubs) < ECHOO_CONN_MAX_PUBS_PER_TURN &&
+                     (batch_host.batch.settle_count - start_settles) < ECHOO_CONN_MAX_SETTLES_PER_TURN &&
+                     batch_host.batch.publish_count < ECHOO_BATCH_MAX_PUBS &&
+                     batch_host.batch.settle_count < ECHOO_BATCH_MAX_SETTLES)) &&
                    (event = pn_connection_driver_next_event(&connection->driver)) != NULL)
+            {
+                ++handled;
                 process_event(connection, event);
-            if (pn_connection_driver_has_event(&connection->driver)) timeout = 0;
+            }
+            if (batch_mode_enabled &&
+                ((batch_host.batch.publish_count - start_pubs) >= ECHOO_CONN_MAX_PUBS_PER_TURN ||
+                 (batch_host.batch.settle_count - start_settles) >= ECHOO_CONN_MAX_SETTLES_PER_TURN ||
+                 batch_host.batch.publish_count >= ECHOO_BATCH_MAX_PUBS ||
+                 batch_host.batch.settle_count >= ECHOO_BATCH_MAX_SETTLES))
+                batch_capped = true;
+            if (pn_connection_driver_has_event(&connection->driver))
+                timeout = 0;
             pn_transport_tick(connection->driver.transport, now);
             if (!connection->authenticated && now - connection->created_at >= idle_timeout_ms)
                 connection->failed = true;
             if (connection->closing_at && now - connection->closing_at >= ECHOO_CLOSE_GRACE_MS)
                 connection->failed = true;
+            if ((connection->failed || pn_connection_driver_finished(&connection->driver)) &&
+                connection->pending_batch_refs == 0)
+            {
+                *cursor = connection->next;
+                free_connection(connection);
+                continue;
+            }
+            cursor = &connection->next;
+        }
+
+        if (batch_mode_enabled)
+        {
+            /* Phase 1b: Collect batched consumer claims (including queues woken
+             * by same-turn publishes/releases and slots freed by settles). */
+            collect_sender_claims(&batch_host, now);
+
+            /* Phase 2 & Phase 3a: Execute single batched synchronous transaction
+             * and dispatch all committed outcomes/deliveries. */
+            execute_and_dispatch_batch(&batch_host, now);
+        }
+        else
+        {
+            for (connection = connections; connection; connection = connection->next)
+            {
+                EchooLink *link;
+                if (connection->closing_at || connection->failed)
+                    continue;
+                for (link = connection->links; link; link = link->next)
+                    pump_sender(connection, link, now);
+            }
+        }
+
+        /* Phase 3b: Refill publisher credits, immediately flush all queued TLS
+         * output in merged records, prune finished connections, and compute
+         * next poll timeout. */
+        cursor = &connections;
+        while ((connection = *cursor) != NULL)
+        {
+            EchooLink *link;
+            for (link = connection->links; link; link = link->next)
+                if (link->pub_refill_needed)
+                    refill_publish_credit(link);
+
+            if (!connection->failed &&
+                pn_connection_driver_write_buffer(&connection->driver).size > 0)
+            {
+                if (flush_connection_write(connection))
+                    timeout = 0;
+            }
+            else
+            {
+                refresh_connection_outgoing(connection);
+            }
+
             if (connection->failed || pn_connection_driver_finished(&connection->driver))
             {
                 *cursor = connection->next;
                 free_connection(connection);
                 continue;
             }
+
+            if (pn_connection_driver_has_event(&connection->driver))
+                timeout = 0;
+
             if (!connection->closing_at)
+            {
                 for (link = connection->links; link; link = link->next)
                 {
-                    pump_sender(connection, link, now);
-                    if (!link->closed && pn_link_is_sender(link->link) &&
-                        link->next_poll == 0 && pn_link_credit(link->link) > 0 &&
-                        link->inflight < max_inflight &&
-                        outgoing_bytes(connection) < (size_t) echoo_max_message_bytes &&
-                        total_buffered_bytes() <= (size_t) max_buffer_bytes - echoo_max_message_bytes)
-                        timeout = 0;
+                    if (link->closed || !pn_link_is_sender(link->link))
+                        continue;
+                    if (link->next_poll == 0)
+                    {
+                        if (pn_link_credit(link->link) > 0 &&
+                            link->inflight < max_inflight &&
+                            connection->cached_outgoing_bytes < (size_t) echoo_max_message_bytes &&
+                            (size_t) max_buffer_bytes >= (size_t) echoo_max_message_bytes &&
+                            total_buffered_bytes_fast() <= (size_t) max_buffer_bytes - (size_t) echoo_max_message_bytes)
+                            timeout = 0;
+                    }
+                    else if (timeout > 0)
+                    {
+                        int64 rem = link->next_poll - now;
+                        if (rem <= 0)
+                            timeout = 0;
+                        else if (rem < timeout)
+                            timeout = (long) rem;
+                    }
                 }
+            }
             cursor = &connection->next;
         }
-#if PG_VERSION_NUM >= 170000
-        waitset = CreateWaitEventSet(NULL, max_connections + 3);
-#else
-        waitset = CreateWaitEventSet(CurrentMemoryContext, max_connections + 3);
-#endif
-        AddWaitEventToSet(waitset, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
-        AddWaitEventToSet(waitset, WL_EXIT_ON_PM_DEATH, PGINVALID_SOCKET, NULL, NULL);
-        AddWaitEventToSet(waitset, WL_SOCKET_ACCEPT, listener, NULL, NULL);
-        for (connection = connections; connection; connection = connection->next)
-        {
-            uint32 flags = 0;
-            if (!pn_connection_driver_read_closed(&connection->driver) &&
-                !pn_connection_driver_has_event(&connection->driver) &&
-                pn_connection_driver_read_buffer(&connection->driver).size)
-                flags |= WL_SOCKET_READABLE;
-            if (pn_connection_driver_write_buffer(&connection->driver).size)
-                flags |= WL_SOCKET_WRITEABLE;
-            if (flags)
-                AddWaitEventToSet(waitset, flags, connection->socket, NULL, connection);
-        }
+
+        if (batch_capped)
+            timeout = 0;
+
+        waitset = sync_waitset(waitset, listener);
         count = WaitEventSetWait(waitset, timeout, events, max_connections + 2, PG_WAIT_EXTENSION);
-        FreeWaitEventSet(waitset);
         for (i = 0; i < count; ++i)
         {
-            if (events[i].events & WL_LATCH_SET) continue;
+            if (events[i].events & WL_LATCH_SET)
+                continue;
             if (events[i].user_data)
-                service_io((EchooConnection *) events[i].user_data, events[i].events);
+                io_more |= service_io((EchooConnection *) events[i].user_data, events[i].events);
             else if (events[i].events & WL_SOCKET_ACCEPT)
                 accept_connections(listener);
         }
     }
+    if (waitset)
+        FreeWaitEventSet(waitset);
     closesocket(listener);
     while (connections)
     {
@@ -944,6 +2291,12 @@ echoo_pgmq_main(Datum main_arg)
         free_connection(connections);
         connections = next;
     }
+    if (batch_host_initialized)
+    {
+        batch_host_free(&batch_host);
+        batch_host_initialized = false;
+    }
+    drain_receipt_pool();
     pn_ssl_domain_free(tls_domain);
     proc_exit(0);
 }
