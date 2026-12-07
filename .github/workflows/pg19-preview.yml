@@ -1,6 +1,6 @@
 # PostgreSQL 19 preview: same ordinary steps as ci.yml, kept in a separate workflow so the
 # release automation (scripts/release_from_ci.py reads only ci.yml runs with the exact
-# PG16/17/18 job set) is unchanged. Promote PG19 into ci.yml and the release matrix together.
+# PG18 job set) is unchanged. Promote PG19 into ci.yml and the release matrix together.
 name: PostgreSQL 19 preview regression (not release, not qualification)
 
 on:

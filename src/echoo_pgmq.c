@@ -94,6 +94,18 @@ static bool waitset_dirty = true;
 static bool batch_mode_enabled = true;
 static bool pipeline_mode_enabled = true;
 static EchooIoPipeline *io_pipeline = NULL;
+
+static void
+io_pipeline_exit_callback(int code, Datum arg)
+{
+    (void) code;
+    (void) arg;
+    if (io_pipeline)
+    {
+        echoo_io_pipeline_stop(io_pipeline);
+        io_pipeline = NULL;
+    }
+}
 static int64 last_stat_report_ms = 0;
 static bool stat_report_pending = false;
 
@@ -2550,9 +2562,16 @@ pg_batch_host_push_claim(EchooPgBatchHost *host, EchooPgConsumer *consumer,
     if (host->batch.claim_req_count >= host->claim_meta_cap)
     {
         int new_cap = host->claim_meta_cap ? host->claim_meta_cap * 2 : 64;
-        EchooPgClaimMeta *grown = realloc(host->claim_meta, sizeof(*grown) * (size_t) new_cap);
+        /* malloc + copy instead of realloc: GCC's -fanalyzer (security.yml)
+         * mis-tracks realloc on this path and reports a false leak. */
+        EchooPgClaimMeta *grown = malloc(sizeof(*grown) * (size_t) new_cap);
         if (!grown)
             return -1;
+        if (host->claim_meta)
+        {
+            memcpy(grown, host->claim_meta, sizeof(*grown) * (size_t) host->claim_meta_cap);
+            free(host->claim_meta);
+        }
         host->claim_meta = grown;
         host->claim_meta_cap = new_cap;
     }
@@ -3342,6 +3361,10 @@ pg_run_pipeline_main(void)
     cfg.tls_private_key = tls_private_key;
     cfg.tls_ca_file = tls_ca_file;
 
+    /* Join the I/O threads before exit() runs library atexit handlers (such
+     * as OpenSSL's global cleanup) if this worker exits through ereport(FATAL)
+     * or an escaped ERROR while the pipeline is running. */
+    on_proc_exit(io_pipeline_exit_callback, (Datum) 0);
     io_pipeline = echoo_io_pipeline_start(&cfg, errbuf, sizeof(errbuf));
     if (!io_pipeline)
         ereport(FATAL, (errmsg("echoo_pgmq: %s", errbuf),

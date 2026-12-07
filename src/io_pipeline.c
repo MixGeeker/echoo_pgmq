@@ -52,6 +52,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
@@ -2766,6 +2767,9 @@ echoo_io_pipeline_start(const EchooIoConfig *cfg, char *errbuf, size_t errbuf_si
     EchooIoPipeline *pipe;
     int t;
     int num_threads;
+#ifndef _WIN32
+    sigset_t all_signals, saved_signals;
+#endif
 
     if (!cfg || !cfg->tls_certificate || !cfg->tls_certificate[0] ||
         !cfg->tls_private_key || !cfg->tls_private_key[0] ||
@@ -2874,7 +2878,15 @@ echoo_io_pipeline_start(const EchooIoConfig *cfg, char *errbuf, size_t errbuf_si
 #endif
     }
 
-    /* Spawn all OS I/O threads after per-thread resources are ready. */
+    /* Spawn all OS I/O threads after per-thread resources are ready.
+     * POSIX threads inherit the creator's signal mask. Block every signal
+     * while spawning so PostgreSQL's process-directed signals (SIGTERM, SIGHUP,
+     * SIGUSR1, ...) are only ever handled on the backend's main thread, never
+     * on an I/O thread that knows nothing about PostgreSQL state. */
+#ifndef _WIN32
+    sigfillset(&all_signals);
+    pthread_sigmask(SIG_SETMASK, &all_signals, &saved_signals);
+#endif
     for (t = 0; t < pipe->num_threads; ++t)
     {
         EchooIoWorker *w = &pipe->workers[t];
@@ -2892,6 +2904,7 @@ echoo_io_pipeline_start(const EchooIoConfig *cfg, char *errbuf, size_t errbuf_si
 #else
         if (pthread_create(&w->thread_handle, NULL, io_worker_main, w) != 0)
         {
+            pthread_sigmask(SIG_SETMASK, &saved_signals, NULL);
             if (errbuf && errbuf_size)
                 io_strlcpy(errbuf, "pthread_create failed", errbuf_size);
             echoo_io_pipeline_stop(pipe);
@@ -2900,6 +2913,9 @@ echoo_io_pipeline_start(const EchooIoConfig *cfg, char *errbuf, size_t errbuf_si
         w->thread_started = true;
 #endif
     }
+#ifndef _WIN32
+    pthread_sigmask(SIG_SETMASK, &saved_signals, NULL);
+#endif
 
     return pipe;
 }

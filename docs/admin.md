@@ -69,7 +69,7 @@ SQL enqueue可以和业务更新同事务，但调用方自行承担事务长度
 ## 常见故障
 
 - listener没起来：检查shared_preload_libraries、enabled、目标数据库、角色、证书权限、Proton/OpenSSL动态库与端口冲突
-- PG16 worker登录被拒：内部角色需LOGIN且无密码，同时pg_hba显式拒绝外部该角色；PG17/18可NOLOGIN
+- （v0.1.2及更早，PG16）worker登录被拒：内部角色需LOGIN且无密码，同时pg_hba显式拒绝外部该角色；PG17及以上可NOLOGIN。v0.1.3起只支持PG18及以上
 - TLS握手失败：检查双向CA、证书有效期/EKU、客户端服务器名与SAN，避免为排障关闭验证
 - Unauthorized/link refused：队列必须存在，CN角色必须有显式ACL；重新创建同名角色后旧授权不应自动继承
 - Rejected/容量错误：看SQLSTATE与队列/全局容量、消息编码/尺寸、死信占用；不要盲目重试形成风暴

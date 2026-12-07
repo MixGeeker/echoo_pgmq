@@ -28,7 +28,10 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y clang cmake libssl-dev postgresql-server-dev-16
+          sudo apt-get install -y postgresql-common ca-certificates
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libssl-dev postgresql-server-dev-18
           python scripts/fetch_dependency.py proton "$RUNNER_TEMP/proton-src"
           cmake -S "$RUNNER_TEMP/proton-src" -B "$RUNNER_TEMP/proton-build" \
             -DCMAKE_C_COMPILER=clang -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/proton" \
@@ -45,7 +48,7 @@ jobs:
           mkdir -p security-results/static
           for source in src/*.c; do
             gcc -c "$source" -o "security-results/static/$(basename "$source").o" \
-              -Iinclude -I/usr/include/postgresql/16/server -I/usr/include/postgresql \
+              -Iinclude -I/usr/include/postgresql/18/server -I/usr/include/postgresql \
               -I"$RUNNER_TEMP/proton/include" -std=c11 -D_GNU_SOURCE \
               -Wall -Wextra -Wno-unused-parameter -Werror -fanalyzer \
               2>&1 | tee -a security-results/gcc-analyzer.txt
