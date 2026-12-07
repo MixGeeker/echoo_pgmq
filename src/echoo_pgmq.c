@@ -9,6 +9,7 @@
 #include "fmgr.h"
 #include "libpq/pqsignal.h"
 #include "miscadmin.h"
+#include "pgstat.h"
 #include "postmaster/bgworker.h"
 #include "storage/ipc.h"
 #include "storage/latch.h"
@@ -87,6 +88,7 @@ static size_t cached_total_outgoing_bytes = 0;
 static pn_ssl_domain_t *tls_domain = NULL;
 static bool waitset_dirty = true;
 static bool batch_mode_enabled = true;
+static int64 last_stat_report_ms = 0;
 
 #define ECHOO_MAX_SESSIONS 8
 #define ECHOO_FRAME_BYTES 65536
@@ -1599,7 +1601,7 @@ dispatch_batch_fallback(EchooBatchHost *host, int64 now)
 
     /* Single-operation abort (e.g. lock_timeout 55P03 or commit-fault hook):
      * avoid re-running the exact same failing transaction a second time. */
-    if (total_ops == 1)
+    if (total_ops == 1 && echoo_storage_batch_supported())
     {
         if (host->batch.settle_count == 1)
         {
@@ -1781,7 +1783,16 @@ execute_and_dispatch_batch(EchooBatchHost *host, int64 now)
     if (echoo_db_execute_batch(&host->batch))
         dispatch_batch_committed(host, now);
     else
+    {
+        if (!echoo_storage_batch_supported() && batch_mode_enabled)
+        {
+            /* Keep serving through the SQL functions; never write columns by
+             * position into a table layout this binary does not know. */
+            batch_mode_enabled = false;
+            ereport(WARNING, (errmsg("echoo_pgmq: native batch engine disabled; using SQL function path")));
+        }
         dispatch_batch_fallback(host, now);
+    }
 
     release_batch_refs_and_deferred(host);
     batch_host_reset(host);
@@ -2205,6 +2216,20 @@ echoo_pgmq_main(Datum main_arg)
                 for (link = connection->links; link; link = link->next)
                     pump_sender(connection, link, now);
             }
+        }
+
+        /* Background workers never reach the backend idle loop that flushes
+         * pending table statistics, so without this the worker's inserts,
+         * updates and deletes on echoo_pgmq.messages are invisible to
+         * autovacuum until the worker exits and the table only bloats.
+         * Its non-forced form keys off the last transaction's stop time and
+         * so never flushes while the worker is idle; force at most once per
+         * second instead (cheap when nothing is pending). Must run outside a
+         * transaction. */
+        if (now - last_stat_report_ms >= 1000)
+        {
+            pgstat_report_stat(true);
+            last_stat_report_ms = now;
         }
 
         /* Phase 3b: Refill publisher credits, immediately flush all queued TLS

@@ -58,6 +58,7 @@ ORDINARY_TESTS = [
     "tests/test_amqp_integration.py::test_excessive_nesting_is_rejected_before_proton_decoding",
     "tests/test_spi_plan_cache.py::test_repeated_worker_operations_and_empty_claims",
     "tests/test_spi_plan_cache.py::test_capacity_rejection_then_recovery_uses_same_worker",
+    "tests/test_worker_table_stats.py::test_worker_message_writes_reach_table_statistics",
     "tests/test_spi_plan_cache.py::test_function_cost_change_revalidates_worker_plans",
     "tests/test_spi_plan_cache.py::test_lock_timeout_then_recovery_reuses_settings_plan",
 ]

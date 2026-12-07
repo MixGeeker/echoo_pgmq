@@ -16,8 +16,10 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # Native platform families per PostgreSQL major. v0.1.2 adds Linux arm64.
-PLATFORMS = {'v0.1.0': 2, 'v0.1.1': 2, 'v0.1.2': 3}
-SQL_VERSIONS = {'v0.1.1': ['0.1.0', '0.1.1'], 'v0.1.2': ['0.1.0', '0.1.1', '0.1.2']}
+# v0.1.3 is native-only (batch storage engine); its SQL set equals v0.1.2.
+PLATFORMS = {'v0.1.0': 2, 'v0.1.1': 2, 'v0.1.2': 3, 'v0.1.3': 3}
+SQL_VERSIONS = {'v0.1.1': ['0.1.0', '0.1.1'], 'v0.1.2': ['0.1.0', '0.1.1', '0.1.2'],
+                'v0.1.3': ['0.1.0', '0.1.1', '0.1.2']}
 
 
 def require(condition, message):
@@ -278,7 +280,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--publish', action='store_true')
-    parser.add_argument('--config', choices=('releases/v0.1.0.json', 'releases/v0.1.1.json', 'releases/v0.1.2.json'), default='releases/v0.1.2.json')
+    parser.add_argument('--config', choices=('releases/v0.1.0.json', 'releases/v0.1.1.json', 'releases/v0.1.2.json', 'releases/v0.1.3.json'), default='releases/v0.1.3.json')
     args = parser.parse_args()
     config = json.loads((ROOT / args.config).read_text())
     api = GitHub(config['repository'], os.environ['GH_TOKEN'])

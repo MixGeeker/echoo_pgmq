@@ -67,6 +67,20 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 r.validate_config(dict(config, **{field:value}))
 
+    def test_v013_is_native_only_with_sql_012_set(self):
+        config = {'repository':'MixGeeker/echoo_pgmq','tag':'v0.1.3',
+                  'distribution_version':'0.1.3','native_build_version':'0.1.3',
+                  'sql_default_version':'0.1.0','extensionVersion':'0.1.0',
+                  'sql_available_versions':['0.1.0','0.1.1','0.1.2'],
+                  'expected_tests_per_phase':{'16':52,'17':52,'18':60},
+                  'user_reported_testing':'not yet performed for v0.1.3',
+                  'artifacts':[{'id':i,'name':str(i)} for i in range(18)]}
+        r.validate_config(config)
+        for field,value in [('native_build_version','0.1.2'),
+                            ('sql_available_versions',['0.1.0','0.1.1','0.1.2','0.1.3'])]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                r.validate_config(dict(config, **{field:value}))
+
     def test_unsafe_zip_paths_rejected(self):
         for name in ('../x', '/x', 'a/../../x', 'a\\b', 'C:/x'):
             with self.subTest(name=name), self.assertRaises(ValueError):
