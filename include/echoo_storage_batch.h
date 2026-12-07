@@ -149,4 +149,10 @@ int echoo_batch_add_claim(EchooBatch *batch, const EchooBatchClaimReq *req);
  * transaction aborted (batch->tx_aborted = true; caller should fall back). */
 bool echoo_db_execute_batch(EchooBatch *batch);
 
+/* False once the live echoo_pgmq table layout was found to differ from the
+ * column layout the batch engine writes (for example after a future SQL
+ * version changes these tables). The worker then uses the per-item SQL
+ * function path for the rest of its lifetime. */
+bool echoo_storage_batch_supported(void);
+
 #endif
