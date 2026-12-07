@@ -1,5 +1,8 @@
 /* Independent PostgreSQL transaction bridge for the AMQP worker. */
 #include "postgres.h"
+#if PG_VERSION_NUM < 180000
+#error "echoo_pgmq requires PostgreSQL 18 or newer"
+#endif
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "catalog/pg_type_d.h"

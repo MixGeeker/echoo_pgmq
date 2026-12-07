@@ -1,13 +1,18 @@
 /*
- * Native PostgreSQL C batch storage engine for echoo_pgmq.
+ * Native PostgreSQL 18+ C batch storage engine for echoo_pgmq.
  *
  * Bypasses PL/pgSQL and SPI per-message overhead by operating directly on the
- * ordinary WAL-logged echoo_pgmq tables via PostgreSQL TableAM, IndexAM and
- * SysCache APIs, while preserving 100% of the schema, locking order, ACL,
+ * ordinary WAL-logged echoo_pgmq tables via PostgreSQL 18 TableAM, IndexAM
+ * (including nbtree native SK_SEARCHARRAY batch scans and direct index_insert),
+ * and SysCache APIs, while preserving 100% of the schema, locking order, ACL,
  * capacity, durability (synchronous_commit=on, fsync=on, full_page_writes=on),
  * poison-message quarantine and pg_dump invariants.
  */
 #include "postgres.h"
+#if PG_VERSION_NUM < 180000
+#error "echoo_pgmq requires PostgreSQL 18 or newer"
+#endif
+
 #include "access/detoast.h"
 #include "access/genam.h"
 #include "access/heapam.h"
@@ -17,6 +22,7 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "access/xlog.h"
+#include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_authid.h"
 #include "catalog/pg_proc.h"
@@ -25,9 +31,11 @@
 #include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
+#include "nodes/pg_list.h"
 #include "storage/lmgr.h"
 #include "storage/proc.h"
 #include "utils/acl.h"
+#include "utils/array.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -44,6 +52,7 @@
 #include "echoo_pgmq.h"
 #include "echoo_storage_batch.h"
 
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -95,18 +104,12 @@
 #define ATT_MSG_EXHAUSTED         12
 #define ATT_MSG_LAST_ERROR        13
 
-#define ECHOO_MULTI_INSERT_CHUNK  64
+#define ECHOO_MULTI_INSERT_CHUNK  256
 #define ECHOO_EXHAUSTED_SWEEP_US  250000 /* 250ms lazy sweep interval */
 #define ECHOO_MAX_POISON_PER_Q    8
 #define ECHOO_MAX_EXHAUSTED_SWEEP 64
-
-#if PG_VERSION_NUM >= 180000
-#define ECHOO_INDEX_BEGINSCAN(heap, idx, snap, nkeys) \
-    index_beginscan((heap), (idx), (snap), NULL, (nkeys), 0)
-#else
-#define ECHOO_INDEX_BEGINSCAN(heap, idx, snap, nkeys) \
-    index_beginscan((heap), (idx), (snap), (nkeys), 0)
-#endif
+#define ECHOO_STACK_SETTLE_MAX    256
+#define ECHOO_LINK_CLAIM_SAFETY_CAP 1024
 
 /* Process-local OID cache invalidated automatically by PG relcache/syscache. */
 typedef struct EchooOidCache
@@ -125,6 +128,7 @@ typedef struct EchooOidCache
     Oid messages_pkey;
     Oid messages_visible_idx;
     Oid messages_exhausted_idx;
+    Oid messages_dead_idx;
     Oid messages_id_seq;
 } EchooOidCache;
 
@@ -149,7 +153,8 @@ echoo_relcache_inval(Datum arg, Oid relid)
         relid == oid_cache.acl_pkey ||
         relid == oid_cache.messages_pkey ||
         relid == oid_cache.messages_visible_idx ||
-        relid == oid_cache.messages_exhausted_idx)
+        relid == oid_cache.messages_exhausted_idx ||
+        relid == oid_cache.messages_dead_idx)
     {
         oid_cache.valid = false;
     }
@@ -248,7 +253,7 @@ echoo_batch_add_publish(EchooBatch *batch, const EchooBatchPublish *item)
 {
     if (batch->publish_count >= batch->publish_cap)
     {
-        int new_cap = batch->publish_cap ? batch->publish_cap * 2 : 64;
+        int new_cap = batch->publish_cap ? batch->publish_cap * 2 : 256;
         EchooBatchPublish *grown = realloc(batch->publishes,
                                            (size_t) new_cap * sizeof(*grown));
         if (!grown)
@@ -270,7 +275,7 @@ echoo_batch_add_settle(EchooBatch *batch, const EchooBatchSettle *item)
 {
     if (batch->settle_count >= batch->settle_cap)
     {
-        int new_cap = batch->settle_cap ? batch->settle_cap * 2 : 64;
+        int new_cap = batch->settle_cap ? batch->settle_cap * 2 : 256;
         EchooBatchSettle *grown = realloc(batch->settles,
                                           (size_t) new_cap * sizeof(*grown));
         if (!grown)
@@ -318,7 +323,7 @@ batch_arena_alloc(EchooBatch *batch, size_t size)
     needed = batch->arena_used + size;
     if (needed > batch->arena_cap)
     {
-        size_t new_cap = batch->arena_cap ? batch->arena_cap : (64 * 1024);
+        size_t new_cap = batch->arena_cap ? batch->arena_cap : (256 * 1024);
         unsigned char *grown;
         while (new_cap < needed)
         {
@@ -360,7 +365,7 @@ batch_push_claimed(EchooBatch *batch, const EchooBatchClaimedMsg *msg)
 {
     if (batch->claimed_count >= batch->claimed_cap)
     {
-        int new_cap = batch->claimed_cap ? batch->claimed_cap * 2 : 64;
+        int new_cap = batch->claimed_cap ? batch->claimed_cap * 2 : 256;
         EchooBatchClaimedMsg *grown = realloc(batch->claimed,
                                               (size_t) new_cap * sizeof(*grown));
         if (!grown)
@@ -439,6 +444,7 @@ resolve_oid_cache(void)
     oid_cache.messages_pkey = require_rel_oid(nsp_oid, "messages_pkey");
     oid_cache.messages_visible_idx = require_rel_oid(nsp_oid, "messages_visible");
     oid_cache.messages_exhausted_idx = require_rel_oid(nsp_oid, "messages_exhausted");
+    oid_cache.messages_dead_idx = require_rel_oid(nsp_oid, "messages_dead");
     oid_cache.messages_id_seq = require_rel_oid(nsp_oid, "messages_id_seq");
     oid_cache.valid = true;
 }
@@ -501,7 +507,68 @@ typedef struct BatchLimitsCtx
     HeapTuple locked_tuple;
 } BatchLimitsCtx;
 
+typedef struct SettleCand
+{
+    int64 id;
+    int settle_idx;
+} SettleCand;
+
+typedef enum MsgIdxStateKind
+{
+    MSG_STATE_READY = 0,
+    MSG_STATE_INFLIGHT = 1,
+    MSG_STATE_DEAD = 2
+} MsgIdxStateKind;
+
+typedef struct MsgInsertMeta
+{
+    int64 id;
+    int64 queue_id;
+    TimestampTz available_at;
+    MsgIdxStateKind state;
+    bool exhausted;
+} MsgInsertMeta;
+
+/*
+ * Direct PG 18 index insertion context for echoo_pgmq.messages.
+ * When messages has only the 4 standard schema indexes (all ready), this
+ * bypasses CreateExecutorState/ExecOpenIndices/ExecPrepareQual/ExecQual/
+ * FormIndexDatum completely, calling native index_insert() with stack Datums
+ * and setting indexUnchanged=true on primary-key updates (enabling PG nbtree
+ * bottom-up index deletion).
+ * If any custom extra index exists, falls back transparently to ExecInsertIndexTuples.
+ */
+typedef struct MsgIndexCtx
+{
+    bool fast_mode;
+    LOCKMODE idx_lock;
+    Relation msg_rel;
+    Relation pkey_rel;
+    Relation visible_rel;
+    Relation exhausted_rel;
+    Relation dead_rel;
+    IndexInfo *pkey_ii;
+    IndexInfo *visible_ii;
+    IndexInfo *exhausted_ii;
+    IndexInfo *dead_ii;
+    /* Fallback executor path when non-standard indexes exist */
+    EState **estate_p;
+    ResultRelInfo *fallback_rri;
+} MsgIndexCtx;
+
 /* ---------------- Helper Functions ---------------- */
+
+static int
+cmp_settle_cand(const void *a, const void *b)
+{
+    const SettleCand *ca = (const SettleCand *) a;
+    const SettleCand *cb = (const SettleCand *) b;
+    if (ca->id < cb->id)
+        return -1;
+    if (ca->id > cb->id)
+        return 1;
+    return (ca->settle_idx < cb->settle_idx) ? -1 : (ca->settle_idx > cb->settle_idx ? 1 : 0);
+}
 
 static int
 find_or_add_queue(BatchQueueCtx **queues_p, int *count_p, int *cap_p,
@@ -511,7 +578,7 @@ find_or_add_queue(BatchQueueCtx **queues_p, int *count_p, int *cap_p,
     BatchQueueCtx *queues = *queues_p;
     for (i = 0; i < *count_p; ++i)
     {
-        if (strcmp(queues[i].name, name) == 0)
+        if (queues[i].name == name || strcmp(queues[i].name, name) == 0)
         {
             if (need_quota_lock)
                 queues[i].need_quota_lock = true;
@@ -541,7 +608,8 @@ find_or_add_acl(BatchAclEntry **acls_p, int *count_p, int *cap_p,
     BatchAclEntry *acls = *acls_p;
     for (i = 0; i < *count_p; ++i)
     {
-        if (acls[i].q_idx == q_idx && strcmp(acls[i].identity, identity) == 0)
+        if (acls[i].q_idx == q_idx &&
+            (acls[i].identity == identity || strcmp(acls[i].identity, identity) == 0))
             return i;
     }
     if (*count_p >= *cap_p)
@@ -560,7 +628,7 @@ find_or_add_acl(BatchAclEntry **acls_p, int *count_p, int *cap_p,
     return i;
 }
 
-static bool
+static inline bool
 datum_text_equals(Datum d, const char *literal, size_t literal_len)
 {
     text *t = DatumGetTextPP(d);
@@ -571,10 +639,154 @@ datum_text_equals(Datum d, const char *literal, size_t literal_len)
     return match;
 }
 
+static bool
+messages_has_standard_indexes_only(Relation msg_rel)
+{
+    List *idx_oids = RelationGetIndexList(msg_rel);
+    bool has_pkey = false, has_vis = false, has_exh = false, has_dead = false;
+    bool ok = false;
+
+    if (list_length(idx_oids) == 4)
+    {
+        ListCell *lc;
+        foreach(lc, idx_oids)
+        {
+            Oid oid = lfirst_oid(lc);
+            if (oid == oid_cache.messages_pkey)
+                has_pkey = true;
+            else if (oid == oid_cache.messages_visible_idx)
+                has_vis = true;
+            else if (oid == oid_cache.messages_exhausted_idx)
+                has_exh = true;
+            else if (oid == oid_cache.messages_dead_idx)
+                has_dead = true;
+        }
+        ok = (has_pkey && has_vis && has_exh && has_dead);
+    }
+    list_free(idx_oids);
+    return ok;
+}
+
 static void
-update_tuple_and_indexes(Relation rel, ResultRelInfo *rri, EState *estate,
-                         ItemPointer otid, TupleTableSlot *new_slot,
-                         CommandId cid, Snapshot snapshot)
+ensure_msg_visible_opened(MsgIndexCtx *mctx)
+{
+    if (!mctx->visible_rel)
+        mctx->visible_rel = index_open(oid_cache.messages_visible_idx, mctx->idx_lock);
+    if (!mctx->visible_ii)
+        mctx->visible_ii = BuildDummyIndexInfo(mctx->visible_rel);
+}
+
+static void
+ensure_msg_exhausted_opened(MsgIndexCtx *mctx)
+{
+    if (!mctx->exhausted_rel)
+        mctx->exhausted_rel = index_open(oid_cache.messages_exhausted_idx, mctx->idx_lock);
+    if (!mctx->exhausted_ii)
+        mctx->exhausted_ii = BuildDummyIndexInfo(mctx->exhausted_rel);
+}
+
+static void
+ensure_msg_dead_opened(MsgIndexCtx *mctx)
+{
+    if (!mctx->dead_rel)
+        mctx->dead_rel = index_open(oid_cache.messages_dead_idx, mctx->idx_lock);
+    if (!mctx->dead_ii)
+        mctx->dead_ii = BuildDummyIndexInfo(mctx->dead_rel);
+}
+
+static void
+insert_msg_indexes_direct(MsgIndexCtx *mctx, ItemPointer tid,
+                          int64 msg_id, int64 queue_id, TimestampTz available_at,
+                          MsgIdxStateKind state, bool exhausted,
+                          bool is_update)
+{
+    Datum pkey_val = Int64GetDatum(msg_id);
+    bool pkey_null = false;
+
+    if (!mctx->pkey_ii)
+        mctx->pkey_ii = BuildDummyIndexInfo(mctx->pkey_rel);
+
+    index_insert(mctx->pkey_rel, &pkey_val, &pkey_null, tid, mctx->msg_rel,
+                 UNIQUE_CHECK_YES, is_update /* id never changes on UPDATE */,
+                 mctx->pkey_ii);
+
+    if (state == MSG_STATE_DEAD)
+    {
+        Datum dead_vals[2];
+        bool dead_nulls[2] = {false, false};
+        ensure_msg_dead_opened(mctx);
+        dead_vals[0] = Int64GetDatum(queue_id);
+        dead_vals[1] = Int64GetDatum(msg_id);
+        index_insert(mctx->dead_rel, dead_vals, dead_nulls, tid, mctx->msg_rel,
+                     UNIQUE_CHECK_NO, false, mctx->dead_ii);
+    }
+    else if (!exhausted)
+    {
+        /* state IN ('ready', 'inflight') AND NOT exhausted */
+        Datum vis_vals[3];
+        bool vis_nulls[3] = {false, false, false};
+        ensure_msg_visible_opened(mctx);
+        vis_vals[0] = Int64GetDatum(queue_id);
+        vis_vals[1] = TimestampTzGetDatum(available_at);
+        vis_vals[2] = Int64GetDatum(msg_id);
+        index_insert(mctx->visible_rel, vis_vals, vis_nulls, tid, mctx->msg_rel,
+                     UNIQUE_CHECK_NO, false, mctx->visible_ii);
+    }
+    else if (state == MSG_STATE_INFLIGHT)
+    {
+        /* state = 'inflight' AND exhausted */
+        Datum exh_vals[3];
+        bool exh_nulls[3] = {false, false, false};
+        ensure_msg_exhausted_opened(mctx);
+        exh_vals[0] = Int64GetDatum(queue_id);
+        exh_vals[1] = TimestampTzGetDatum(available_at);
+        exh_vals[2] = Int64GetDatum(msg_id);
+        index_insert(mctx->exhausted_rel, exh_vals, exh_nulls, tid, mctx->msg_rel,
+                     UNIQUE_CHECK_NO, false, mctx->exhausted_ii);
+    }
+}
+
+static void
+update_msg_tuple_and_indexes(MsgIndexCtx *mctx,
+                             ItemPointer otid, TupleTableSlot *new_slot,
+                             int64 msg_id, int64 queue_id, TimestampTz available_at,
+                             MsgIdxStateKind state, bool exhausted,
+                             CommandId cid, Snapshot snapshot)
+{
+    TM_FailureData tmfd;
+    LockTupleMode lockmode;
+    TU_UpdateIndexes update_indexes = TU_None;
+    TM_Result tmres;
+
+    tmres = table_tuple_update(mctx->msg_rel, otid, new_slot, cid, snapshot,
+                               InvalidSnapshot, true, &tmfd,
+                               &lockmode, &update_indexes);
+    if (tmres != TM_Ok)
+        elog(ERROR, "echoo_pgmq: locked tuple update failed (tmres=%d)", (int) tmres);
+
+    if (update_indexes != TU_None)
+    {
+        if (mctx->fast_mode)
+        {
+            insert_msg_indexes_direct(mctx, &new_slot->tts_tid,
+                                      msg_id, queue_id, available_at,
+                                      state, exhausted, true);
+        }
+        else
+        {
+            ExecInsertIndexTuples(mctx->fallback_rri, new_slot, *mctx->estate_p,
+                                  false, false, NULL, NIL,
+                                  (update_indexes == TU_Summarizing));
+            ResetPerTupleExprContext(*mctx->estate_p);
+        }
+    }
+}
+
+/* Lazy-executor update helper for queues & limits (99.9% HOT, zero index work). */
+static void
+update_quota_tuple_lazy(Relation rel, ResultRelInfo **rri_p, EState **estate_p,
+                        int rri_idx, ItemPointer otid, TupleTableSlot *new_slot,
+                        CommandId cid, Snapshot snapshot)
 {
     TM_FailureData tmfd;
     LockTupleMode lockmode;
@@ -585,16 +797,21 @@ update_tuple_and_indexes(Relation rel, ResultRelInfo *rri, EState *estate,
                                InvalidSnapshot, true, &tmfd,
                                &lockmode, &update_indexes);
     if (tmres != TM_Ok)
-        elog(ERROR, "echoo_pgmq: locked tuple update failed (tmres=%d)", (int) tmres);
+        elog(ERROR, "echoo_pgmq: locked quota tuple update failed (tmres=%d)", (int) tmres);
 
     if (update_indexes != TU_None)
     {
-        /* Pass update=false because our synthetic EState has no planner
-         * RangeTblEntry; B-tree unique checks still recognize our own updated
-         * tuple version via xmax, and echoo_pgmq has no summarizing indexes. */
-        ExecInsertIndexTuples(rri, new_slot, estate, false, false, NULL, NIL,
+        if (*estate_p == NULL)
+            *estate_p = CreateExecutorState();
+        if (*rri_p == NULL)
+        {
+            *rri_p = palloc0(sizeof(ResultRelInfo));
+            InitResultRelInfo(*rri_p, rel, rri_idx, NULL, 0);
+            ExecOpenIndices(*rri_p, false);
+        }
+        ExecInsertIndexTuples(*rri_p, new_slot, *estate_p, false, false, NULL, NIL,
                               (update_indexes == TU_Summarizing));
-        ResetPerTupleExprContext(estate);
+        ResetPerTupleExprContext(*estate_p);
     }
 }
 
@@ -609,7 +826,7 @@ lock_limits_row(Relation limits_rel, Relation limits_pkey,
     TupleTableSlot *lock_slot = table_slot_create(limits_rel, NULL);
 
     ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_BOOLEQ, BoolGetDatum(true));
-    scan = ECHOO_INDEX_BEGINSCAN(limits_rel, limits_pkey, snapshot, 1);
+    scan = index_beginscan(limits_rel, limits_pkey, snapshot, NULL, 1, 0);
     index_rescan(scan, &skey, 1, NULL, 0);
 
     if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
@@ -642,87 +859,151 @@ lock_limits_row(Relation limits_rel, Relation limits_pkey,
     ExecDropSingleTupleTableSlot(scan_slot);
 }
 
-/* Lookup queue_id by queue name (unlocked read pass for sorting by queue_id). */
+/* Lookup all queues by name reusing a single IndexScanDesc + TupleTableSlot.
+ * When queue_count == 1 and need_quota_lock is set, lock immediately in-place
+ * to eliminate a redundant queues_pkey lookup (single-queue lock order is
+ * strictly limits -> queue). */
 static void
-lookup_queue_by_name(Relation queues_rel, Relation queues_name_key,
-                     Snapshot snapshot, BatchQueueCtx *qctx)
+lookup_queues_batch(Relation queues_rel, Relation queues_name_key,
+                    Snapshot snapshot, CommandId cid,
+                    BatchQueueCtx *queues, int queue_count,
+                    bool lock_single_inline)
 {
-    ScanKeyData skey;
     IndexScanDesc scan;
-    TupleTableSlot *scan_slot = table_slot_create(queues_rel, NULL);
-    text *name_text = cstring_to_text(qctx->name);
+    TupleTableSlot *scan_slot;
+    TupleTableSlot *lock_slot = NULL;
+    int q;
 
-    ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(name_text));
-    skey.sk_collation = queues_name_key->rd_indcollation[0];
-    scan = ECHOO_INDEX_BEGINSCAN(queues_rel, queues_name_key, snapshot, 1);
-    index_rescan(scan, &skey, 1, NULL, 0);
+    if (queue_count <= 0)
+        return;
 
-    if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
+    scan_slot = table_slot_create(queues_rel, NULL);
+    if (lock_single_inline)
+        lock_slot = table_slot_create(queues_rel, NULL);
+    scan = index_beginscan(queues_rel, queues_name_key, snapshot, NULL, 1, 0);
+
+    for (q = 0; q < queue_count; ++q)
     {
-        slot_getallattrs(scan_slot);
-        qctx->exists = true;
-        qctx->tid = scan_slot->tts_tid;
-        qctx->queue_id = DatumGetInt64(scan_slot->tts_values[ATT_Q_QUEUE_ID - 1]);
-        qctx->max_messages = DatumGetInt64(scan_slot->tts_values[ATT_Q_MAX_MESSAGES - 1]);
-        qctx->max_bytes = DatumGetInt64(scan_slot->tts_values[ATT_Q_MAX_BYTES - 1]);
-        qctx->max_message_bytes = DatumGetInt32(scan_slot->tts_values[ATT_Q_MAX_MESSAGE_BYTES - 1]);
-        qctx->max_attempts = DatumGetInt32(scan_slot->tts_values[ATT_Q_MAX_ATTEMPTS - 1]);
-        qctx->message_count = DatumGetInt64(scan_slot->tts_values[ATT_Q_MESSAGE_COUNT - 1]);
-        qctx->total_bytes = DatumGetInt64(scan_slot->tts_values[ATT_Q_TOTAL_BYTES - 1]);
+        BatchQueueCtx *qctx = &queues[q];
+        ScanKeyData skey;
+        text *name_text = cstring_to_text(qctx->name);
+
+        ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(name_text));
+        skey.sk_collation = queues_name_key->rd_indcollation[0];
+        index_rescan(scan, &skey, 1, NULL, 0);
+
+        if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
+        {
+            if (lock_single_inline && qctx->need_quota_lock)
+            {
+                ItemPointerData tid = scan_slot->tts_tid;
+                TM_FailureData tmfd;
+                TM_Result tmres;
+
+                tmres = table_tuple_lock(queues_rel, &tid, snapshot, lock_slot, cid,
+                                         LockTupleNoKeyExclusive, LockWaitBlock,
+                                         TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
+                                         TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
+                                         &tmfd);
+                if (tmres == TM_Ok)
+                {
+                    slot_getallattrs(lock_slot);
+                    qctx->exists = true;
+                    qctx->locked = true;
+                    qctx->tid = tid;
+                    qctx->queue_id = DatumGetInt64(lock_slot->tts_values[ATT_Q_QUEUE_ID - 1]);
+                    qctx->max_messages = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_MESSAGES - 1]);
+                    qctx->max_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_BYTES - 1]);
+                    qctx->max_message_bytes = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_MESSAGE_BYTES - 1]);
+                    qctx->max_attempts = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_ATTEMPTS - 1]);
+                    qctx->message_count = DatumGetInt64(lock_slot->tts_values[ATT_Q_MESSAGE_COUNT - 1]);
+                    qctx->total_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_TOTAL_BYTES - 1]);
+                    qctx->locked_tuple = ExecCopySlotHeapTuple(lock_slot);
+                }
+            }
+            else
+            {
+                slot_getallattrs(scan_slot);
+                qctx->exists = true;
+                qctx->tid = scan_slot->tts_tid;
+                qctx->queue_id = DatumGetInt64(scan_slot->tts_values[ATT_Q_QUEUE_ID - 1]);
+                qctx->max_messages = DatumGetInt64(scan_slot->tts_values[ATT_Q_MAX_MESSAGES - 1]);
+                qctx->max_bytes = DatumGetInt64(scan_slot->tts_values[ATT_Q_MAX_BYTES - 1]);
+                qctx->max_message_bytes = DatumGetInt32(scan_slot->tts_values[ATT_Q_MAX_MESSAGE_BYTES - 1]);
+                qctx->max_attempts = DatumGetInt32(scan_slot->tts_values[ATT_Q_MAX_ATTEMPTS - 1]);
+                qctx->message_count = DatumGetInt64(scan_slot->tts_values[ATT_Q_MESSAGE_COUNT - 1]);
+                qctx->total_bytes = DatumGetInt64(scan_slot->tts_values[ATT_Q_TOTAL_BYTES - 1]);
+            }
+        }
+
+        pfree(name_text);
     }
 
     index_endscan(scan);
+    if (lock_slot)
+        ExecDropSingleTupleTableSlot(lock_slot);
     ExecDropSingleTupleTableSlot(scan_slot);
-    pfree(name_text);
 }
 
-/* Lock a queue row by queue_id (FOR NO KEY UPDATE) and refresh latest values. */
+/* Lock multiple queue rows in strictly ascending queue_id order, reusing one scan. */
 static void
-lock_queue_row(Relation queues_rel, Relation queues_pkey,
-               Snapshot snapshot, CommandId cid, BatchQueueCtx *qctx)
+lock_queues_ordered(Relation queues_rel, Relation queues_pkey,
+                    Snapshot snapshot, CommandId cid,
+                    BatchQueueCtx *queues, const int *lock_order, int n_lock)
 {
-    ScanKeyData skey;
     IndexScanDesc scan;
-    TupleTableSlot *scan_slot = table_slot_create(queues_rel, NULL);
-    TupleTableSlot *lock_slot = table_slot_create(queues_rel, NULL);
+    TupleTableSlot *scan_slot;
+    TupleTableSlot *lock_slot;
+    int a;
 
-    ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(qctx->queue_id));
-    scan = ECHOO_INDEX_BEGINSCAN(queues_rel, queues_pkey, snapshot, 1);
-    index_rescan(scan, &skey, 1, NULL, 0);
+    if (n_lock <= 0)
+        return;
 
-    if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
+    scan_slot = table_slot_create(queues_rel, NULL);
+    lock_slot = table_slot_create(queues_rel, NULL);
+    scan = index_beginscan(queues_rel, queues_pkey, snapshot, NULL, 1, 0);
+
+    for (a = 0; a < n_lock; ++a)
     {
-        ItemPointerData tid = scan_slot->tts_tid;
-        TM_FailureData tmfd;
-        TM_Result tmres;
+        BatchQueueCtx *qctx = &queues[lock_order[a]];
+        ScanKeyData skey;
 
-        tmres = table_tuple_lock(queues_rel, &tid, snapshot, lock_slot, cid,
-                                 LockTupleNoKeyExclusive, LockWaitBlock,
-                                 TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
-                                 TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
-                                 &tmfd);
-        if (tmres == TM_Ok)
+        ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(qctx->queue_id));
+        index_rescan(scan, &skey, 1, NULL, 0);
+
+        if (index_getnext_slot(scan, ForwardScanDirection, scan_slot))
         {
-            slot_getallattrs(lock_slot);
-            qctx->locked = true;
-            qctx->tid = tid;
-            qctx->max_messages = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_MESSAGES - 1]);
-            qctx->max_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_BYTES - 1]);
-            qctx->max_message_bytes = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_MESSAGE_BYTES - 1]);
-            qctx->max_attempts = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_ATTEMPTS - 1]);
-            qctx->message_count = DatumGetInt64(lock_slot->tts_values[ATT_Q_MESSAGE_COUNT - 1]);
-            qctx->total_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_TOTAL_BYTES - 1]);
-            qctx->locked_tuple = ExecCopySlotHeapTuple(lock_slot);
+            ItemPointerData tid = scan_slot->tts_tid;
+            TM_FailureData tmfd;
+            TM_Result tmres;
+
+            tmres = table_tuple_lock(queues_rel, &tid, snapshot, lock_slot, cid,
+                                     LockTupleNoKeyExclusive, LockWaitBlock,
+                                     TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
+                                     TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
+                                     &tmfd);
+            if (tmres == TM_Ok)
+            {
+                slot_getallattrs(lock_slot);
+                qctx->locked = true;
+                qctx->tid = tid;
+                qctx->max_messages = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_MESSAGES - 1]);
+                qctx->max_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_MAX_BYTES - 1]);
+                qctx->max_message_bytes = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_MESSAGE_BYTES - 1]);
+                qctx->max_attempts = DatumGetInt32(lock_slot->tts_values[ATT_Q_MAX_ATTEMPTS - 1]);
+                qctx->message_count = DatumGetInt64(lock_slot->tts_values[ATT_Q_MESSAGE_COUNT - 1]);
+                qctx->total_bytes = DatumGetInt64(lock_slot->tts_values[ATT_Q_TOTAL_BYTES - 1]);
+                qctx->locked_tuple = ExecCopySlotHeapTuple(lock_slot);
+            }
+            else
+            {
+                qctx->exists = false;
+            }
         }
         else
         {
-            /* Concurrently dropped queue. */
             qctx->exists = false;
         }
-    }
-    else
-    {
-        qctx->exists = false;
     }
 
     index_endscan(scan);
@@ -730,74 +1011,87 @@ lock_queue_row(Relation queues_rel, Relation queues_pkey,
     ExecDropSingleTupleTableSlot(scan_slot);
 }
 
-/* Verify role existence via AUTHNAME syscache and match regrole in queue_acl. */
+/* Batch resolve deduplicated role + queue_acl checks reusing a single scan. */
 static void
-resolve_acl_entry(Relation acl_rel, Relation acl_pkey, Snapshot snapshot,
-                  const BatchQueueCtx *queues, BatchAclEntry *acl)
+resolve_acl_entries_batch(Relation acl_rel, Relation acl_pkey, Snapshot snapshot,
+                          const BatchQueueCtx *queues, BatchAclEntry *acls, int acl_count)
 {
-    const BatchQueueCtx *qctx = &queues[acl->q_idx];
-    HeapTuple roletup;
-    Oid role_oid;
-    ScanKeyData skeys[2];
     IndexScanDesc scan;
     TupleTableSlot *slot;
-    text *principal_text;
+    int i;
 
-    acl->can_produce = false;
-    acl->can_consume = false;
-    if (!qctx->exists)
+    if (acl_count <= 0)
         return;
-
-    roletup = SearchSysCache1(AUTHNAME, CStringGetDatum(acl->identity));
-    if (!HeapTupleIsValid(roletup))
-        return;
-    role_oid = ((Form_pg_authid) GETSTRUCT(roletup))->oid;
-    ReleaseSysCache(roletup);
-
-    principal_text = cstring_to_text(acl->identity);
-    ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(qctx->queue_id));
-    ScanKeyInit(&skeys[1], 2, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(principal_text));
-    skeys[1].sk_collation = acl_pkey->rd_indcollation[1];
 
     slot = table_slot_create(acl_rel, NULL);
-    scan = ECHOO_INDEX_BEGINSCAN(acl_rel, acl_pkey, snapshot, 2);
-    index_rescan(scan, skeys, 2, NULL, 0);
+    scan = index_beginscan(acl_rel, acl_pkey, snapshot, NULL, 2, 0);
 
-    if (index_getnext_slot(scan, ForwardScanDirection, slot))
+    for (i = 0; i < acl_count; ++i)
     {
-        Oid acl_role;
-        slot_getallattrs(slot);
-        acl_role = DatumGetObjectId(slot->tts_values[ATT_ACL_PRINCIPAL_ROLE - 1]);
-        if (acl_role == role_oid)
+        BatchAclEntry *acl = &acls[i];
+        const BatchQueueCtx *qctx = &queues[acl->q_idx];
+        HeapTuple roletup;
+        Oid role_oid;
+        ScanKeyData skeys[2];
+        text *principal_text;
+
+        acl->can_produce = false;
+        acl->can_consume = false;
+        if (!qctx->exists)
+            continue;
+
+        roletup = SearchSysCache1(AUTHNAME, CStringGetDatum(acl->identity));
+        if (!HeapTupleIsValid(roletup))
+            continue;
+        role_oid = ((Form_pg_authid) GETSTRUCT(roletup))->oid;
+        ReleaseSysCache(roletup);
+
+        principal_text = cstring_to_text(acl->identity);
+        ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(qctx->queue_id));
+        ScanKeyInit(&skeys[1], 2, BTEqualStrategyNumber, F_TEXTEQ, PointerGetDatum(principal_text));
+        skeys[1].sk_collation = acl_pkey->rd_indcollation[1];
+        index_rescan(scan, skeys, 2, NULL, 0);
+
+        if (index_getnext_slot(scan, ForwardScanDirection, slot))
         {
-            acl->can_produce = DatumGetBool(slot->tts_values[ATT_ACL_CAN_PRODUCE - 1]);
-            acl->can_consume = DatumGetBool(slot->tts_values[ATT_ACL_CAN_CONSUME - 1]);
+            Oid acl_role;
+            slot_getallattrs(slot);
+            acl_role = DatumGetObjectId(slot->tts_values[ATT_ACL_PRINCIPAL_ROLE - 1]);
+            if (acl_role == role_oid)
+            {
+                acl->can_produce = DatumGetBool(slot->tts_values[ATT_ACL_CAN_PRODUCE - 1]);
+                acl->can_consume = DatumGetBool(slot->tts_values[ATT_ACL_CAN_CONSUME - 1]);
+            }
         }
+
+        pfree(principal_text);
     }
 
     index_endscan(scan);
     ExecDropSingleTupleTableSlot(slot);
-    pfree(principal_text);
 }
 
 /* Bounded sweep (<= 64 rows) moving expired exhausted inflight messages to dead. */
 static bool
-sweep_exhausted_for_queue(Relation msg_rel, Relation idx_exhausted,
-                          ResultRelInfo *msg_rri, EState *estate,
+sweep_exhausted_for_queue(MsgIndexCtx *mctx,
+                          TupleTableSlot *scan_slot,
+                          TupleTableSlot *lock_slot,
+                          TupleTableSlot **upd_slot_p,
                           Snapshot snapshot, CommandId cid,
                           int64 queue_id, TimestampTz now)
 {
     ScanKeyData skeys[2];
     IndexScanDesc scan;
-    TupleTableSlot *scan_slot = table_slot_create(msg_rel, NULL);
-    TupleTableSlot *lock_slot = table_slot_create(msg_rel, NULL);
-    TupleTableSlot *upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(msg_rel), &TTSOpsHeapTuple);
     int moved = 0;
+    text *dead_txt = NULL;
+    text *err_txt = NULL;
+
+    ensure_msg_exhausted_opened(mctx);
 
     ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(queue_id));
     ScanKeyInit(&skeys[1], 2, BTLessEqualStrategyNumber, F_TIMESTAMPTZ_LE, TimestampTzGetDatum(now));
 
-    scan = ECHOO_INDEX_BEGINSCAN(msg_rel, idx_exhausted, snapshot, 2);
+    scan = index_beginscan(mctx->msg_rel, mctx->exhausted_rel, snapshot, NULL, 2, 0);
     index_rescan(scan, skeys, 2, NULL, 0);
 
     while (moved < ECHOO_MAX_EXHAUSTED_SWEEP &&
@@ -807,7 +1101,7 @@ sweep_exhausted_for_queue(Relation msg_rel, Relation idx_exhausted,
         TM_FailureData tmfd;
         TM_Result tmres;
 
-        tmres = table_tuple_lock(msg_rel, &tid, snapshot, lock_slot, cid,
+        tmres = table_tuple_lock(mctx->msg_rel, &tid, snapshot, lock_slot, cid,
                                  LockTupleExclusive, LockWaitSkip,
                                  TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
                                  TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
@@ -826,8 +1120,15 @@ sweep_exhausted_for_queue(Relation msg_rel, Relation idx_exhausted,
             Datum values[NATTS_MESSAGES];
             bool nulls[NATTS_MESSAGES];
             HeapTuple new_tup;
-            text *dead_txt = cstring_to_text_with_len("dead", 4);
-            text *err_txt = cstring_to_text("maximum delivery attempts exceeded");
+            int64 msg_id = DatumGetInt64(lock_slot->tts_values[ATT_MSG_ID - 1]);
+            TimestampTz avail_at = DatumGetTimestampTz(lock_slot->tts_values[ATT_MSG_AVAILABLE_AT - 1]);
+
+            if (!*upd_slot_p)
+                *upd_slot_p = MakeSingleTupleTableSlot(RelationGetDescr(mctx->msg_rel), &TTSOpsHeapTuple);
+            if (!dead_txt)
+                dead_txt = cstring_to_text_with_len("dead", 4);
+            if (!err_txt)
+                err_txt = cstring_to_text("maximum delivery attempts exceeded");
 
             memcpy(values, lock_slot->tts_values, sizeof(values));
             memcpy(nulls, lock_slot->tts_isnull, sizeof(nulls));
@@ -840,39 +1141,86 @@ sweep_exhausted_for_queue(Relation msg_rel, Relation idx_exhausted,
             values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(err_txt);
             nulls[ATT_MSG_LAST_ERROR - 1] = false;
 
-            new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-            ExecStoreHeapTuple(new_tup, upd_slot, true);
-            update_tuple_and_indexes(msg_rel, msg_rri, estate, &tid, upd_slot, cid, snapshot);
-            ExecClearTuple(upd_slot);
-            pfree(dead_txt);
-            pfree(err_txt);
+            new_tup = heap_form_tuple(RelationGetDescr(mctx->msg_rel), values, nulls);
+            ExecStoreHeapTuple(new_tup, *upd_slot_p, true);
+            update_msg_tuple_and_indexes(mctx, &tid, *upd_slot_p,
+                                         msg_id, queue_id, avail_at,
+                                         MSG_STATE_DEAD, true,
+                                         cid, snapshot);
+            ExecClearTuple(*upd_slot_p);
             moved++;
         }
     }
 
+    if (dead_txt)
+        pfree(dead_txt);
+    if (err_txt)
+        pfree(err_txt);
     index_endscan(scan);
-    ExecDropSingleTupleTableSlot(upd_slot);
-    ExecDropSingleTupleTableSlot(lock_slot);
-    ExecDropSingleTupleTableSlot(scan_slot);
     return moved > 0;
 }
 
-/* Flush accumulated heap_multi_insert slots and update all indexes. */
+/* Flush accumulated heap_multi_insert slots and update indexes (direct PG 18 fast path,
+ * grouped by index for optimal nbtree rightmost-page & CPU cache locality). */
 static void
-flush_multi_insert(Relation msg_rel, ResultRelInfo *msg_rri, EState *estate,
-                   TupleTableSlot **slots, int n_slots,
+flush_multi_insert(MsgIndexCtx *mctx,
+                   TupleTableSlot **slots, const MsgInsertMeta *metas, int n_slots,
                    CommandId cid, BulkInsertState bistate)
 {
     int k;
     if (n_slots <= 0)
         return;
 
-    table_multi_insert(msg_rel, slots, n_slots, cid, 0, bistate);
-    for (k = 0; k < n_slots; ++k)
+    table_multi_insert(mctx->msg_rel, slots, n_slots, cid, 0, bistate);
+
+    if (mctx->fast_mode)
     {
-        ExecInsertIndexTuples(msg_rri, slots[k], estate, false, false, NULL, NIL, false);
-        ResetPerTupleExprContext(estate);
-        ExecClearTuple(slots[k]);
+        bool pkey_null = false;
+        bool vis_nulls[3] = {false, false, false};
+
+        if (!mctx->pkey_ii)
+            mctx->pkey_ii = BuildDummyIndexInfo(mctx->pkey_rel);
+        ensure_msg_visible_opened(mctx);
+
+        /* Pass 1: all monotonic IDs into messages_pkey (hits rightmost leaf cache). */
+        for (k = 0; k < n_slots; ++k)
+        {
+            Datum pkey_val = Int64GetDatum(metas[k].id);
+            index_insert(mctx->pkey_rel, &pkey_val, &pkey_null, &slots[k]->tts_tid,
+                         mctx->msg_rel, UNIQUE_CHECK_YES, false, mctx->pkey_ii);
+        }
+
+        /* Pass 2: all visible/exhausted entries grouped together + clear slots. */
+        for (k = 0; k < n_slots; ++k)
+        {
+            Datum idx_vals[3];
+            idx_vals[0] = Int64GetDatum(metas[k].queue_id);
+            idx_vals[1] = TimestampTzGetDatum(metas[k].available_at);
+            idx_vals[2] = Int64GetDatum(metas[k].id);
+
+            if (!metas[k].exhausted)
+            {
+                index_insert(mctx->visible_rel, idx_vals, vis_nulls, &slots[k]->tts_tid,
+                             mctx->msg_rel, UNIQUE_CHECK_NO, false, mctx->visible_ii);
+            }
+            else if (metas[k].state == MSG_STATE_INFLIGHT)
+            {
+                ensure_msg_exhausted_opened(mctx);
+                index_insert(mctx->exhausted_rel, idx_vals, vis_nulls, &slots[k]->tts_tid,
+                             mctx->msg_rel, UNIQUE_CHECK_NO, false, mctx->exhausted_ii);
+            }
+            ExecClearTuple(slots[k]);
+        }
+    }
+    else
+    {
+        for (k = 0; k < n_slots; ++k)
+        {
+            ExecInsertIndexTuples(mctx->fallback_rri, slots[k], *mctx->estate_p,
+                                  false, false, NULL, NIL, false);
+            ResetPerTupleExprContext(*mctx->estate_p);
+            ExecClearTuple(slots[k]);
+        }
     }
 }
 
@@ -901,17 +1249,21 @@ echoo_db_execute_batch(EchooBatch *batch)
         CommandId cid;
         TimestampTz now;
         bool need_quota_locks = false;
-        bool did_settle_mutation = false;
+        bool may_write_msg_idx = false;
+        bool need_cci_for_claim = false;
 
         Relation limits_rel = NULL, limits_pkey = NULL;
         Relation queues_rel = NULL, queues_pkey = NULL, queues_name_key = NULL;
         Relation acl_rel = NULL, acl_pkey = NULL;
-        Relation msg_rel = NULL, msg_pkey = NULL, msg_visible_idx = NULL, msg_exhausted_idx = NULL;
 
+        MsgIndexCtx mctx;
         EState *estate = NULL;
-        ResultRelInfo *msg_rri = NULL;
         ResultRelInfo *queues_rri = NULL;
         ResultRelInfo *limits_rri = NULL;
+
+        TupleTableSlot *msg_scan_slot = NULL;
+        TupleTableSlot *msg_lock_slot = NULL;
+        TupleTableSlot *msg_upd_slot = NULL;
 
         BatchLimitsCtx lctx;
         BatchQueueCtx *queues = NULL;
@@ -931,6 +1283,8 @@ echoo_db_execute_batch(EchooBatch *batch)
         int i, q;
 
         memset(&lctx, 0, sizeof(lctx));
+        memset(&mctx, 0, sizeof(mctx));
+        mctx.estate_p = &estate;
 
         SetCurrentStatementStartTimestamp();
         StartTransactionCommand();
@@ -948,19 +1302,22 @@ echoo_db_execute_batch(EchooBatch *batch)
         cid = GetCurrentCommandId(true);
         now = GetCurrentTimestamp();
 
-        /* Determine whether any operation modifies retained capacity. */
+        /* Determine whether any operation modifies retained capacity or message indexes. */
         if (batch->publish_count > 0)
-            need_quota_locks = true;
-        else
         {
-            for (i = 0; i < batch->settle_count; ++i)
-            {
-                if (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED)
-                {
-                    need_quota_locks = true;
-                    break;
-                }
-            }
+            need_quota_locks = true;
+            may_write_msg_idx = true;
+        }
+        if (batch->claim_req_count > 0)
+            may_write_msg_idx = true;
+        for (i = 0; i < batch->settle_count; ++i)
+        {
+            if (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED)
+                need_quota_locks = true;
+            else
+                may_write_msg_idx = true;
+            if (need_quota_locks && may_write_msg_idx)
+                break;
         }
 
         /* Collect unique queues and (queue, identity) ACL pairs across batch. */
@@ -1039,93 +1396,96 @@ echoo_db_execute_batch(EchooBatch *batch)
         {
             queues_rel = table_open(oid_cache.queues_rel, AccessShareLock);
         }
-        queues_pkey = index_open(oid_cache.queues_pkey, AccessShareLock);
         queues_name_key = index_open(oid_cache.queues_name_key, AccessShareLock);
+        if (need_quota_locks && queue_count > 1)
+            queues_pkey = index_open(oid_cache.queues_pkey, AccessShareLock);
         acl_rel = table_open(oid_cache.acl_rel, AccessShareLock);
         acl_pkey = index_open(oid_cache.acl_pkey, AccessShareLock);
 
         /* Always open messages with RowExclusiveLock so LOCK TABLE messages IN
          * SHARE MODE blocks publish/claim/settle identically to SQL. */
-        msg_rel = table_open(oid_cache.messages_rel, RowExclusiveLock);
-        msg_pkey = index_open(oid_cache.messages_pkey, AccessShareLock);
-        if (batch->claim_req_count > 0)
+        mctx.msg_rel = table_open(oid_cache.messages_rel, RowExclusiveLock);
+        mctx.idx_lock = may_write_msg_idx ? RowExclusiveLock : AccessShareLock;
+        mctx.pkey_rel = index_open(oid_cache.messages_pkey, mctx.idx_lock);
+        if (batch->claim_req_count > 0 || batch->publish_count > 0)
+            mctx.visible_rel = index_open(oid_cache.messages_visible_idx, mctx.idx_lock);
+
+        /* Enable direct PG 18 index_insert fast path when messages has standard indexes. */
+        mctx.fast_mode = messages_has_standard_indexes_only(mctx.msg_rel) &&
+                         mctx.pkey_rel->rd_index->indisready &&
+                         (!mctx.visible_rel || mctx.visible_rel->rd_index->indisready);
+        if (!mctx.fast_mode && may_write_msg_idx)
         {
-            msg_visible_idx = index_open(oid_cache.messages_visible_idx, AccessShareLock);
-            msg_exhausted_idx = index_open(oid_cache.messages_exhausted_idx, AccessShareLock);
+            estate = CreateExecutorState();
+            mctx.fallback_rri = palloc0(sizeof(ResultRelInfo));
+            InitResultRelInfo(mctx.fallback_rri, mctx.msg_rel, 1, NULL, 0);
+            ExecOpenIndices(mctx.fallback_rri, false);
         }
 
         /* Step (a): Strictly lock limits -> queues (sorted by queue_id asc). */
         if (need_quota_locks)
             lock_limits_row(limits_rel, limits_pkey, snapshot, cid, &lctx);
 
-        for (q = 0; q < queue_count; ++q)
-            lookup_queue_by_name(queues_rel, queues_name_key, snapshot, &queues[q]);
-
-        if (need_quota_locks && queue_count > 0)
         {
-            int *lock_order = palloc((size_t) queue_count * sizeof(int));
-            int n_lock = 0;
-            int a, b;
+            bool lock_single_inline = (need_quota_locks && queue_count == 1);
+            lookup_queues_batch(queues_rel, queues_name_key, snapshot, cid,
+                                queues, queue_count, lock_single_inline);
 
-            for (q = 0; q < queue_count; ++q)
+            if (need_quota_locks && queue_count > 1)
             {
-                if (queues[q].exists && queues[q].need_quota_lock)
-                    lock_order[n_lock++] = q;
-            }
-            /* Insertion sort by queue_id ascending (n_lock is small, typically <= 16). */
-            for (a = 1; a < n_lock; ++a)
-            {
-                int key = lock_order[a];
-                int64 key_id = queues[key].queue_id;
-                b = a - 1;
-                while (b >= 0 && queues[lock_order[b]].queue_id > key_id)
+                int *lock_order = palloc((size_t) queue_count * sizeof(int));
+                int n_lock = 0;
+                int a, b;
+
+                for (q = 0; q < queue_count; ++q)
                 {
-                    lock_order[b + 1] = lock_order[b];
-                    b--;
+                    if (queues[q].exists && queues[q].need_quota_lock)
+                        lock_order[n_lock++] = q;
                 }
-                lock_order[b + 1] = key;
+                /* Insertion sort by queue_id ascending. */
+                for (a = 1; a < n_lock; ++a)
+                {
+                    int key = lock_order[a];
+                    int64 key_id = queues[key].queue_id;
+                    b = a - 1;
+                    while (b >= 0 && queues[lock_order[b]].queue_id > key_id)
+                    {
+                        lock_order[b + 1] = lock_order[b];
+                        b--;
+                    }
+                    lock_order[b + 1] = key;
+                }
+                lock_queues_ordered(queues_rel, queues_pkey, snapshot, cid,
+                                    queues, lock_order, n_lock);
+                pfree(lock_order);
             }
-            for (a = 0; a < n_lock; ++a)
-                lock_queue_row(queues_rel, queues_pkey, snapshot, cid, &queues[lock_order[a]]);
-            pfree(lock_order);
         }
 
-        /* Step (b): Deduplicated role + queue_acl checks. */
-        for (i = 0; i < acl_count; ++i)
-            resolve_acl_entry(acl_rel, acl_pkey, snapshot, queues, &acls[i]);
+        /* Step (b): Deduplicated role + queue_acl checks (reusing one scan). */
+        resolve_acl_entries_batch(acl_rel, acl_pkey, snapshot, queues, acls, acl_count);
 
-        /* Prepare executor state and open indexes once for the whole batch. */
-        estate = CreateExecutorState();
-        msg_rri = palloc0(sizeof(ResultRelInfo));
-        InitResultRelInfo(msg_rri, msg_rel, 1, NULL, 0);
-        ExecOpenIndices(msg_rri, false);
-
-        if (need_quota_locks)
-        {
-            queues_rri = palloc0(sizeof(ResultRelInfo));
-            InitResultRelInfo(queues_rri, queues_rel, 2, NULL, 0);
-            ExecOpenIndices(queues_rri, false);
-
-            limits_rri = palloc0(sizeof(ResultRelInfo));
-            InitResultRelInfo(limits_rri, limits_rel, 3, NULL, 0);
-            ExecOpenIndices(limits_rri, false);
-        }
-
-        /* ---------------- Stage 1: Batch Settle ---------------- */
+        /* ---------------- Stage 1: Batch Settle (PG 18 nbtree SK_SEARCHARRAY) ---------------- */
         if (batch->settle_count > 0)
         {
-            TupleTableSlot *scan_slot = table_slot_create(msg_rel, NULL);
-            TupleTableSlot *lock_slot = table_slot_create(msg_rel, NULL);
-            TupleTableSlot *upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(msg_rel),
-                                                                &TTSOpsHeapTuple);
-            IndexScanDesc scan = ECHOO_INDEX_BEGINSCAN(msg_rel, msg_pkey, snapshot, 1);
+            SettleCand stack_cands[ECHOO_STACK_SETTLE_MAX];
+            Datum stack_ids[ECHOO_STACK_SETTLE_MAX];
+            SettleCand *cands = stack_cands;
+            Datum *unique_ids = stack_ids;
+            int n_cand = 0;
+            bool sorted = true;
+            int64 prev_id = PG_INT64_MIN;
+
+            if (batch->settle_count > ECHOO_STACK_SETTLE_MAX)
+            {
+                cands = palloc((size_t) batch->settle_count * sizeof(*cands));
+                unique_ids = palloc((size_t) batch->settle_count * sizeof(*unique_ids));
+            }
 
             for (i = 0; i < batch->settle_count; ++i)
             {
                 EchooBatchSettle *s = &batch->settles[i];
                 BatchQueueCtx *qctx = &queues[settle_q_idx[i]];
                 const BatchAclEntry *acl = &acls[settle_acl_idx[i]];
-                ScanKeyData skey;
 
                 s->applied = false;
                 if (!qctx->exists || !acl->can_consume)
@@ -1133,23 +1493,105 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (s->outcome == ECHOO_OUTCOME_ACCEPTED && (!lctx.loaded || !qctx->locked))
                     continue;
 
-                ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, Int64GetDatum(s->id));
+                if (n_cand > 0 && s->id < prev_id)
+                    sorted = false;
+                prev_id = s->id;
+                cands[n_cand].id = s->id;
+                cands[n_cand].settle_idx = i;
+                n_cand++;
+            }
+
+            if (n_cand > 0)
+            {
+                int n_unique = 0;
+                ArrayType *id_arr = NULL;
+                ScanKeyData skey;
+                IndexScanDesc scan;
+                TimestampTz settle_now = GetCurrentTimestamp();
+                int cand_cursor = 0;
+
+                text *dead_txt = NULL;
+                text *ready_txt = NULL;
+                text *rej_err_txt = NULL;
+                text *exh_err_txt = NULL;
+                text *mod_err_txt = NULL;
+
+                if (!sorted && n_cand > 1)
+                    qsort(cands, (size_t) n_cand, sizeof(*cands), cmp_settle_cand);
+
+                for (i = 0; i < n_cand; ++i)
+                {
+                    if (n_unique == 0 || cands[i].id != DatumGetInt64(unique_ids[n_unique - 1]))
+                        unique_ids[n_unique++] = Int64GetDatum(cands[i].id);
+                }
+
+                msg_scan_slot = table_slot_create(mctx.msg_rel, NULL);
+                msg_lock_slot = table_slot_create(mctx.msg_rel, NULL);
+
+                if (n_unique == 1)
+                {
+                    ScanKeyInit(&skey, 1, BTEqualStrategyNumber, F_INT8EQ, unique_ids[0]);
+                }
+                else
+                {
+                    id_arr = construct_array_builtin(unique_ids, n_unique, INT8OID);
+                    ScanKeyEntryInitialize(&skey,
+                                           SK_SEARCHARRAY,
+                                           1,
+                                           BTEqualStrategyNumber,
+                                           INT8OID,
+                                           InvalidOid,
+                                           F_INT8EQ,
+                                           PointerGetDatum(id_arr));
+                }
+
+                /* Single PG 18 nbtree scan across all settled message IDs:
+                 * adjacent IDs traverse leaf pages horizontally with a single pin. */
+                scan = index_beginscan(mctx.msg_rel, mctx.pkey_rel, snapshot, NULL, 1, 0);
                 index_rescan(scan, &skey, 1, NULL, 0);
 
-                if (!index_getnext_slot(scan, ForwardScanDirection, scan_slot))
-                    continue;
-
+                while (index_getnext_slot(scan, ForwardScanDirection, msg_scan_slot))
                 {
-                    ItemPointerData tid = scan_slot->tts_tid;
+                    ItemPointerData tid = msg_scan_slot->tts_tid;
                     TM_FailureData tmfd;
                     TM_Result tmres;
-                    TimestampTz lease_until;
-                    pg_uuid_t *row_owner;
-                    int64 row_qid, row_gen;
-                    bool row_exhausted;
-                    TimestampTz settle_now;
+                    bool isnull;
+                    int64 row_id;
+                    int lo, hi, ci;
 
-                    tmres = table_tuple_lock(msg_rel, &tid, snapshot, lock_slot, cid,
+                    row_id = DatumGetInt64(slot_getattr(msg_scan_slot, ATT_MSG_ID, &isnull));
+                    if (isnull)
+                        continue;
+
+                    /* Fast O(1) cursor advance for monotonic SAOP scan, binary search fallback. */
+                    while (cand_cursor < n_cand && cands[cand_cursor].id < row_id)
+                        cand_cursor++;
+                    if (cand_cursor < n_cand && cands[cand_cursor].id == row_id)
+                    {
+                        lo = cand_cursor;
+                    }
+                    else
+                    {
+                        int left = 0, right = n_cand;
+                        while (left < right)
+                        {
+                            int mid = left + (right - left) / 2;
+                            if (cands[mid].id < row_id)
+                                left = mid + 1;
+                            else
+                                right = mid;
+                        }
+                        if (left >= n_cand || cands[left].id != row_id)
+                            continue;
+                        lo = left;
+                    }
+                    hi = lo;
+                    while (hi < n_cand && cands[hi].id == row_id)
+                        hi++;
+                    if (lo == cand_cursor)
+                        cand_cursor = hi;
+
+                    tmres = table_tuple_lock(mctx.msg_rel, &tid, snapshot, msg_lock_slot, cid,
                                              LockTupleExclusive, LockWaitBlock,
                                              TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
                                              TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
@@ -1157,145 +1599,201 @@ echoo_db_execute_batch(EchooBatch *batch)
                     if (tmres != TM_Ok)
                         continue;
 
-                    slot_getallattrs(lock_slot);
-                    row_qid = DatumGetInt64(lock_slot->tts_values[ATT_MSG_QUEUE_ID - 1]);
-                    row_gen = DatumGetInt64(lock_slot->tts_values[ATT_MSG_GENERATION - 1]);
-                    if (row_qid != qctx->queue_id ||
-                        row_gen != s->generation ||
-                        lock_slot->tts_isnull[ATT_MSG_OWNER - 1] ||
-                        lock_slot->tts_isnull[ATT_MSG_LEASE_UNTIL - 1] ||
-                        !datum_text_equals(lock_slot->tts_values[ATT_MSG_STATE - 1], "inflight", 8))
+                    slot_getallattrs(msg_lock_slot);
+                    if (msg_lock_slot->tts_isnull[ATT_MSG_OWNER - 1] ||
+                        msg_lock_slot->tts_isnull[ATT_MSG_LEASE_UNTIL - 1] ||
+                        !datum_text_equals(msg_lock_slot->tts_values[ATT_MSG_STATE - 1], "inflight", 8))
                         continue;
 
-                    row_owner = DatumGetUUIDP(lock_slot->tts_values[ATT_MSG_OWNER - 1]);
-                    if (memcmp(row_owner->data, s->owner.data, UUID_LEN) != 0)
-                        continue;
-
-                    lease_until = DatumGetTimestampTz(lock_slot->tts_values[ATT_MSG_LEASE_UNTIL - 1]);
-                    settle_now = GetCurrentTimestamp();
-                    if (lease_until <= settle_now)
-                        continue;
-
-                    row_exhausted = DatumGetBool(lock_slot->tts_values[ATT_MSG_EXHAUSTED - 1]);
-
-                    if (s->outcome == ECHOO_OUTCOME_ACCEPTED)
                     {
-                        Datum body_datum = lock_slot->tts_values[ATT_MSG_BODY - 1];
-                        int64 body_len = (int64) (toast_raw_datum_size(body_datum) - VARHDRSZ);
+                        int64 row_qid = DatumGetInt64(msg_lock_slot->tts_values[ATT_MSG_QUEUE_ID - 1]);
+                        int64 row_gen = DatumGetInt64(msg_lock_slot->tts_values[ATT_MSG_GENERATION - 1]);
+                        pg_uuid_t *row_owner = DatumGetUUIDP(msg_lock_slot->tts_values[ATT_MSG_OWNER - 1]);
+                        TimestampTz lease_until = DatumGetTimestampTz(msg_lock_slot->tts_values[ATT_MSG_LEASE_UNTIL - 1]);
+                        bool row_exhausted;
 
-                        tmres = table_tuple_delete(msg_rel, &tid, cid, snapshot,
-                                                   InvalidSnapshot, true, &tmfd, false);
-                        if (tmres != TM_Ok)
-                            elog(ERROR, "echoo_pgmq: locked tuple delete failed (tmres=%d)", (int) tmres);
+                        if (lease_until <= settle_now)
+                            continue;
 
-                        qctx->delta_count -= 1;
-                        qctx->delta_bytes -= body_len;
-                        lctx.delta_count -= 1;
-                        lctx.delta_bytes -= body_len;
-                    }
-                    else if (s->outcome == ECHOO_OUTCOME_REJECTED || row_exhausted)
-                    {
-                        Datum values[NATTS_MESSAGES];
-                        bool nulls[NATTS_MESSAGES];
-                        HeapTuple new_tup;
-                        text *dead_txt = cstring_to_text_with_len("dead", 4);
-                        text *err_txt = cstring_to_text(
-                            s->outcome == ECHOO_OUTCOME_REJECTED
-                                ? "consumer rejected"
-                                : "maximum delivery attempts exceeded");
+                        row_exhausted = DatumGetBool(msg_lock_slot->tts_values[ATT_MSG_EXHAUSTED - 1]);
 
-                        memcpy(values, lock_slot->tts_values, sizeof(values));
-                        memcpy(nulls, lock_slot->tts_isnull, sizeof(nulls));
-                        values[ATT_MSG_STATE - 1] = PointerGetDatum(dead_txt);
-                        nulls[ATT_MSG_STATE - 1] = false;
-                        values[ATT_MSG_OWNER - 1] = (Datum) 0;
-                        nulls[ATT_MSG_OWNER - 1] = true;
-                        values[ATT_MSG_LEASE_UNTIL - 1] = (Datum) 0;
-                        nulls[ATT_MSG_LEASE_UNTIL - 1] = true;
-                        values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(err_txt);
-                        nulls[ATT_MSG_LAST_ERROR - 1] = false;
-
-                        new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-                        ExecStoreHeapTuple(new_tup, upd_slot, true);
-                        update_tuple_and_indexes(msg_rel, msg_rri, estate, &tid, upd_slot, cid, snapshot);
-                        ExecClearTuple(upd_slot);
-                        pfree(dead_txt);
-                        pfree(err_txt);
-                    }
-                    else
-                    {
-                        /* RELEASED or MODIFIED with remaining attempts -> ready */
-                        Datum values[NATTS_MESSAGES];
-                        bool nulls[NATTS_MESSAGES];
-                        HeapTuple new_tup;
-                        text *ready_txt = cstring_to_text_with_len("ready", 5);
-                        text *err_txt = NULL;
-
-                        memcpy(values, lock_slot->tts_values, sizeof(values));
-                        memcpy(nulls, lock_slot->tts_isnull, sizeof(nulls));
-                        values[ATT_MSG_STATE - 1] = PointerGetDatum(ready_txt);
-                        nulls[ATT_MSG_STATE - 1] = false;
-                        values[ATT_MSG_OWNER - 1] = (Datum) 0;
-                        nulls[ATT_MSG_OWNER - 1] = true;
-                        values[ATT_MSG_LEASE_UNTIL - 1] = (Datum) 0;
-                        nulls[ATT_MSG_LEASE_UNTIL - 1] = true;
-                        values[ATT_MSG_AVAILABLE_AT - 1] = TimestampTzGetDatum(settle_now);
-                        nulls[ATT_MSG_AVAILABLE_AT - 1] = false;
-                        if (s->outcome == ECHOO_OUTCOME_MODIFIED)
+                        for (ci = lo; ci < hi; ++ci)
                         {
-                            err_txt = cstring_to_text("consumer modified");
-                            values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(err_txt);
-                            nulls[ATT_MSG_LAST_ERROR - 1] = false;
-                        }
-                        else
-                        {
-                            values[ATT_MSG_LAST_ERROR - 1] = (Datum) 0;
-                            nulls[ATT_MSG_LAST_ERROR - 1] = true;
-                        }
+                            int si = cands[ci].settle_idx;
+                            EchooBatchSettle *s = &batch->settles[si];
+                            BatchQueueCtx *qctx = &queues[settle_q_idx[si]];
 
-                        new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-                        ExecStoreHeapTuple(new_tup, upd_slot, true);
-                        update_tuple_and_indexes(msg_rel, msg_rri, estate, &tid, upd_slot, cid, snapshot);
-                        ExecClearTuple(upd_slot);
-                        pfree(ready_txt);
-                        if (err_txt)
-                            pfree(err_txt);
-                    }
+                            if (row_qid != qctx->queue_id ||
+                                row_gen != s->generation ||
+                                memcmp(row_owner->data, s->owner.data, UUID_LEN) != 0)
+                                continue;
 
-                    s->applied = true;
-                    did_settle_mutation = true;
-
-                    /* Immediately release the consumer's inflight slot for Stage 2/3. */
-                    if (claim_states)
-                    {
-                        if (s->claim_req_idx >= 0 && s->claim_req_idx < batch->claim_req_count)
-                        {
-                            if (claim_states[s->claim_req_idx].effective_inflight > 0)
-                                claim_states[s->claim_req_idx].effective_inflight--;
-                        }
-                        else
-                        {
-                            int r;
-                            for (r = 0; r < batch->claim_req_count; ++r)
+                            if (s->outcome == ECHOO_OUTCOME_ACCEPTED)
                             {
-                                if (memcmp(batch->claims[r].owner.data, s->owner.data, UUID_LEN) == 0)
+                                Datum body_datum = msg_lock_slot->tts_values[ATT_MSG_BODY - 1];
+                                int64 body_len = (int64) (toast_raw_datum_size(body_datum) - VARHDRSZ);
+
+                                tmres = table_tuple_delete(mctx.msg_rel, &tid, cid, snapshot,
+                                                           InvalidSnapshot, true, &tmfd, false);
+                                if (tmres != TM_Ok)
+                                    elog(ERROR, "echoo_pgmq: locked tuple delete failed (tmres=%d)", (int) tmres);
+
+                                qctx->delta_count -= 1;
+                                qctx->delta_bytes -= body_len;
+                                lctx.delta_count -= 1;
+                                lctx.delta_bytes -= body_len;
+                            }
+                            else if (s->outcome == ECHOO_OUTCOME_REJECTED || row_exhausted)
+                            {
+                                Datum values[NATTS_MESSAGES];
+                                bool nulls[NATTS_MESSAGES];
+                                HeapTuple new_tup;
+                                TimestampTz avail_at = DatumGetTimestampTz(msg_lock_slot->tts_values[ATT_MSG_AVAILABLE_AT - 1]);
+                                text *err_txt;
+
+                                if (!msg_upd_slot)
+                                    msg_upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(mctx.msg_rel),
+                                                                            &TTSOpsHeapTuple);
+                                if (!dead_txt)
+                                    dead_txt = cstring_to_text_with_len("dead", 4);
+                                if (s->outcome == ECHOO_OUTCOME_REJECTED)
                                 {
-                                    if (claim_states[r].effective_inflight > 0)
-                                        claim_states[r].effective_inflight--;
-                                    break;
+                                    if (!rej_err_txt)
+                                        rej_err_txt = cstring_to_text("consumer rejected");
+                                    err_txt = rej_err_txt;
+                                }
+                                else
+                                {
+                                    if (!exh_err_txt)
+                                        exh_err_txt = cstring_to_text("maximum delivery attempts exceeded");
+                                    err_txt = exh_err_txt;
+                                }
+
+                                memcpy(values, msg_lock_slot->tts_values, sizeof(values));
+                                memcpy(nulls, msg_lock_slot->tts_isnull, sizeof(nulls));
+                                values[ATT_MSG_STATE - 1] = PointerGetDatum(dead_txt);
+                                nulls[ATT_MSG_STATE - 1] = false;
+                                values[ATT_MSG_OWNER - 1] = (Datum) 0;
+                                nulls[ATT_MSG_OWNER - 1] = true;
+                                values[ATT_MSG_LEASE_UNTIL - 1] = (Datum) 0;
+                                nulls[ATT_MSG_LEASE_UNTIL - 1] = true;
+                                values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(err_txt);
+                                nulls[ATT_MSG_LAST_ERROR - 1] = false;
+
+                                new_tup = heap_form_tuple(RelationGetDescr(mctx.msg_rel), values, nulls);
+                                ExecStoreHeapTuple(new_tup, msg_upd_slot, true);
+                                update_msg_tuple_and_indexes(&mctx, &tid, msg_upd_slot,
+                                                             row_id, row_qid, avail_at,
+                                                             MSG_STATE_DEAD, row_exhausted,
+                                                             cid, snapshot);
+                                ExecClearTuple(msg_upd_slot);
+                            }
+                            else
+                            {
+                                /* RELEASED or MODIFIED with remaining attempts -> ready */
+                                Datum values[NATTS_MESSAGES];
+                                bool nulls[NATTS_MESSAGES];
+                                HeapTuple new_tup;
+
+                                if (!msg_upd_slot)
+                                    msg_upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(mctx.msg_rel),
+                                                                            &TTSOpsHeapTuple);
+                                if (!ready_txt)
+                                    ready_txt = cstring_to_text_with_len("ready", 5);
+
+                                memcpy(values, msg_lock_slot->tts_values, sizeof(values));
+                                memcpy(nulls, msg_lock_slot->tts_isnull, sizeof(nulls));
+                                values[ATT_MSG_STATE - 1] = PointerGetDatum(ready_txt);
+                                nulls[ATT_MSG_STATE - 1] = false;
+                                values[ATT_MSG_OWNER - 1] = (Datum) 0;
+                                nulls[ATT_MSG_OWNER - 1] = true;
+                                values[ATT_MSG_LEASE_UNTIL - 1] = (Datum) 0;
+                                nulls[ATT_MSG_LEASE_UNTIL - 1] = true;
+                                values[ATT_MSG_AVAILABLE_AT - 1] = TimestampTzGetDatum(settle_now);
+                                nulls[ATT_MSG_AVAILABLE_AT - 1] = false;
+                                if (s->outcome == ECHOO_OUTCOME_MODIFIED)
+                                {
+                                    if (!mod_err_txt)
+                                        mod_err_txt = cstring_to_text("consumer modified");
+                                    values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(mod_err_txt);
+                                    nulls[ATT_MSG_LAST_ERROR - 1] = false;
+                                }
+                                else
+                                {
+                                    values[ATT_MSG_LAST_ERROR - 1] = (Datum) 0;
+                                    nulls[ATT_MSG_LAST_ERROR - 1] = true;
+                                }
+
+                                new_tup = heap_form_tuple(RelationGetDescr(mctx.msg_rel), values, nulls);
+                                ExecStoreHeapTuple(new_tup, msg_upd_slot, true);
+                                update_msg_tuple_and_indexes(&mctx, &tid, msg_upd_slot,
+                                                             row_id, row_qid, settle_now,
+                                                             MSG_STATE_READY, false,
+                                                             cid, snapshot);
+                                ExecClearTuple(msg_upd_slot);
+
+                                /* Only requeuing to ready requires CCI when a consumer will
+                                 * scan this queue in Stage 2; pure ACCEPTED deletes skip CCI. */
+                                if (qctx->claim_count > 0)
+                                    need_cci_for_claim = true;
+                            }
+
+                            s->applied = true;
+
+                            /* Immediately release the consumer's inflight slot for Stage 2/3. */
+                            if (claim_states)
+                            {
+                                if (s->claim_req_idx >= 0 && s->claim_req_idx < batch->claim_req_count)
+                                {
+                                    if (claim_states[s->claim_req_idx].effective_inflight > 0)
+                                        claim_states[s->claim_req_idx].effective_inflight--;
+                                }
+                                else
+                                {
+                                    int r;
+                                    for (r = 0; r < batch->claim_req_count; ++r)
+                                    {
+                                        if (memcmp(batch->claims[r].owner.data, s->owner.data, UUID_LEN) == 0)
+                                        {
+                                            if (claim_states[r].effective_inflight > 0)
+                                                claim_states[r].effective_inflight--;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
+
+                            /* Tuple has been deleted or transitioned out of inflight; do not
+                             * re-apply any duplicate settle entry targeting the same row. */
+                            break;
                         }
                     }
                 }
+
+                index_endscan(scan);
+                if (id_arr)
+                    pfree(id_arr);
+                if (dead_txt)
+                    pfree(dead_txt);
+                if (ready_txt)
+                    pfree(ready_txt);
+                if (rej_err_txt)
+                    pfree(rej_err_txt);
+                if (exh_err_txt)
+                    pfree(exh_err_txt);
+                if (mod_err_txt)
+                    pfree(mod_err_txt);
             }
 
-            index_endscan(scan);
-            ExecDropSingleTupleTableSlot(upd_slot);
-            ExecDropSingleTupleTableSlot(lock_slot);
-            ExecDropSingleTupleTableSlot(scan_slot);
+            if (cands != stack_cands)
+            {
+                pfree(cands);
+                pfree(unique_ids);
+            }
 
-            if (did_settle_mutation)
+            /* Skip CommandCounterIncrement + snapshot refresh on pure ACCEPTED / REJECTED
+             * paths; only run when Stage 1 moved a message back to ready for Stage 2 claim. */
+            if (need_cci_for_claim)
             {
                 CommandCounterIncrement();
                 UpdateActiveSnapshotCommandId();
@@ -1314,6 +1812,8 @@ echoo_db_execute_batch(EchooBatch *batch)
                 const BatchQueueCtx *qctx = &queues[st->q_idx];
                 const BatchAclEntry *acl = &acls[st->acl_idx];
                 int avail_inflight;
+                int hard_cap;
+                int safety_cap;
                 int want;
 
                 if (!qctx->exists || !acl->can_consume ||
@@ -1326,13 +1826,17 @@ echoo_db_execute_batch(EchooBatch *batch)
                 }
 
                 avail_inflight = req->max_inflight - st->effective_inflight;
-                want = req->max_count;
-                if (req->credit < want)
-                    want = req->credit;
-                if (avail_inflight < want)
-                    want = avail_inflight;
-                if (want < 0)
-                    want = 0;
+                hard_cap = (req->credit < avail_inflight) ? req->credit : avail_inflight;
+                if (hard_cap < 0)
+                    hard_cap = 0;
+
+                /* Allow active consumers to drain standing backlog completely without
+                 * artificial truncation below real credit/inflight capacity, while
+                 * keeping a generous per-link safety cap against unbounded single-batch scans. */
+                safety_cap = (req->max_count > ECHOO_LINK_CLAIM_SAFETY_CAP)
+                                 ? req->max_count
+                                 : ECHOO_LINK_CLAIM_SAFETY_CAP;
+                want = (hard_cap < safety_cap) ? hard_cap : safety_cap;
                 st->remaining_want = want;
             }
         }
@@ -1340,13 +1844,18 @@ echoo_db_execute_batch(EchooBatch *batch)
         /* ---------------- Stage 2: Batch Claim (Backlog FIFO Priority) ---------------- */
         if (batch->claim_req_count > 0)
         {
-            TupleTableSlot *scan_slot = table_slot_create(msg_rel, NULL);
-            TupleTableSlot *lock_slot = table_slot_create(msg_rel, NULL);
-            TupleTableSlot *upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(msg_rel),
-                                                                &TTSOpsHeapTuple);
             bool do_exhausted_sweep = saw_exhausted_message ||
                                       (now - last_exhausted_sweep >= ECHOO_EXHAUSTED_SWEEP_US);
             bool any_exhausted_swept = false;
+            IndexScanDesc vis_scan = NULL;
+            text *inflight_txt = NULL;
+            text *dead_txt = NULL;
+            text *rej_err_txt = NULL;
+
+            if (!msg_scan_slot)
+                msg_scan_slot = table_slot_create(mctx.msg_rel, NULL);
+            if (!msg_lock_slot)
+                msg_lock_slot = table_slot_create(mctx.msg_rel, NULL);
 
             now = GetCurrentTimestamp();
 
@@ -1356,7 +1865,6 @@ echoo_db_execute_batch(EchooBatch *batch)
                 int total_want = 0;
                 int c;
                 ScanKeyData skeys[2];
-                IndexScanDesc scan;
                 int poison_inspected = 0;
                 bool stopped_early = false;
 
@@ -1372,20 +1880,35 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (total_want <= 0)
                     continue;
 
+                /* Zero-message fast path: when we hold the queue's quota lock and its
+                 * retained message_count is strictly 0, no ready/inflight/exhausted rows
+                 * can exist — skip both index scans and enable Stage 3 fusion directly. */
+                if (qctx->locked && (qctx->message_count + qctx->delta_count) == 0)
+                {
+                    qctx->backlog_drained = true;
+                    continue;
+                }
+
                 if (do_exhausted_sweep)
                 {
-                    if (sweep_exhausted_for_queue(msg_rel, msg_exhausted_idx, msg_rri,
-                                                  estate, snapshot, cid, qctx->queue_id, now))
+                    if (sweep_exhausted_for_queue(&mctx, msg_scan_slot, msg_lock_slot,
+                                                  &msg_upd_slot, snapshot, cid,
+                                                  qctx->queue_id, now))
                         any_exhausted_swept = true;
+                }
+
+                if (!vis_scan)
+                {
+                    ensure_msg_visible_opened(&mctx);
+                    vis_scan = index_beginscan(mctx.msg_rel, mctx.visible_rel,
+                                               snapshot, NULL, 2, 0);
                 }
 
                 ScanKeyInit(&skeys[0], 1, BTEqualStrategyNumber, F_INT8EQ,
                             Int64GetDatum(qctx->queue_id));
                 ScanKeyInit(&skeys[1], 2, BTLessEqualStrategyNumber, F_TIMESTAMPTZ_LE,
                             TimestampTzGetDatum(now));
-
-                scan = ECHOO_INDEX_BEGINSCAN(msg_rel, msg_visible_idx, snapshot, 2);
-                index_rescan(scan, skeys, 2, NULL, 0);
+                index_rescan(vis_scan, skeys, 2, NULL, 0);
 
                 while (total_want > 0 && poison_inspected < ECHOO_MAX_POISON_PER_Q)
                 {
@@ -1399,11 +1922,11 @@ echoo_db_execute_batch(EchooBatch *batch)
                     size_t body_size;
                     bool is_poison;
 
-                    if (!index_getnext_slot(scan, ForwardScanDirection, scan_slot))
+                    if (!index_getnext_slot(vis_scan, ForwardScanDirection, msg_scan_slot))
                         break;
 
-                    tid = scan_slot->tts_tid;
-                    tmres = table_tuple_lock(msg_rel, &tid, snapshot, lock_slot, cid,
+                    tid = msg_scan_slot->tts_tid;
+                    tmres = table_tuple_lock(mctx.msg_rel, &tid, snapshot, msg_lock_slot, cid,
                                              LockTupleExclusive, LockWaitSkip,
                                              TUPLE_LOCK_FLAG_LOCK_UPDATE_IN_PROGRESS |
                                              TUPLE_LOCK_FLAG_FIND_LAST_VERSION,
@@ -1411,19 +1934,19 @@ echoo_db_execute_batch(EchooBatch *batch)
                     if (tmres != TM_Ok)
                         continue;
 
-                    slot_getallattrs(lock_slot);
-                    if (DatumGetInt64(lock_slot->tts_values[ATT_MSG_QUEUE_ID - 1]) != qctx->queue_id ||
-                        DatumGetBool(lock_slot->tts_values[ATT_MSG_EXHAUSTED - 1]) ||
-                        DatumGetTimestampTz(lock_slot->tts_values[ATT_MSG_AVAILABLE_AT - 1]) > now ||
-                        !(datum_text_equals(lock_slot->tts_values[ATT_MSG_STATE - 1], "ready", 5) ||
-                          datum_text_equals(lock_slot->tts_values[ATT_MSG_STATE - 1], "inflight", 8)))
+                    slot_getallattrs(msg_lock_slot);
+                    if (DatumGetInt64(msg_lock_slot->tts_values[ATT_MSG_QUEUE_ID - 1]) != qctx->queue_id ||
+                        DatumGetBool(msg_lock_slot->tts_values[ATT_MSG_EXHAUSTED - 1]) ||
+                        DatumGetTimestampTz(msg_lock_slot->tts_values[ATT_MSG_AVAILABLE_AT - 1]) > now ||
+                        !(datum_text_equals(msg_lock_slot->tts_values[ATT_MSG_STATE - 1], "ready", 5) ||
+                          datum_text_equals(msg_lock_slot->tts_values[ATT_MSG_STATE - 1], "inflight", 8)))
                         continue;
 
-                    msg_id = DatumGetInt64(lock_slot->tts_values[ATT_MSG_ID - 1]);
-                    gen = DatumGetInt64(lock_slot->tts_values[ATT_MSG_GENERATION - 1]);
-                    attempts = DatumGetInt32(lock_slot->tts_values[ATT_MSG_ATTEMPTS - 1]);
-                    attempt_limit = DatumGetInt32(lock_slot->tts_values[ATT_MSG_ATTEMPT_LIMIT - 1]);
-                    body_datum = lock_slot->tts_values[ATT_MSG_BODY - 1];
+                    msg_id = DatumGetInt64(msg_lock_slot->tts_values[ATT_MSG_ID - 1]);
+                    gen = DatumGetInt64(msg_lock_slot->tts_values[ATT_MSG_GENERATION - 1]);
+                    attempts = DatumGetInt32(msg_lock_slot->tts_values[ATT_MSG_ATTEMPTS - 1]);
+                    attempt_limit = DatumGetInt32(msg_lock_slot->tts_values[ATT_MSG_ATTEMPT_LIMIT - 1]);
+                    body_datum = msg_lock_slot->tts_values[ATT_MSG_BODY - 1];
                     payload = DatumGetByteaPP(body_datum);
                     body_size = VARSIZE_ANY_EXHDR(payload);
 
@@ -1437,15 +1960,23 @@ echoo_db_execute_batch(EchooBatch *batch)
                         Datum values[NATTS_MESSAGES];
                         bool nulls[NATTS_MESSAGES];
                         HeapTuple new_tup;
-                        text *dead_txt = cstring_to_text_with_len("dead", 4);
-                        text *err_txt = cstring_to_text("consumer rejected");
                         int32 new_attempts = attempts + 1;
+                        bool new_exhausted = (new_attempts >= attempt_limit);
+                        TimestampTz avail_at = DatumGetTimestampTz(msg_lock_slot->tts_values[ATT_MSG_AVAILABLE_AT - 1]);
 
                         if ((Pointer) payload != DatumGetPointer(body_datum))
                             pfree(payload);
 
-                        memcpy(values, lock_slot->tts_values, sizeof(values));
-                        memcpy(nulls, lock_slot->tts_isnull, sizeof(nulls));
+                        if (!msg_upd_slot)
+                            msg_upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(mctx.msg_rel),
+                                                                    &TTSOpsHeapTuple);
+                        if (!dead_txt)
+                            dead_txt = cstring_to_text_with_len("dead", 4);
+                        if (!rej_err_txt)
+                            rej_err_txt = cstring_to_text("consumer rejected");
+
+                        memcpy(values, msg_lock_slot->tts_values, sizeof(values));
+                        memcpy(nulls, msg_lock_slot->tts_isnull, sizeof(nulls));
                         values[ATT_MSG_STATE - 1] = PointerGetDatum(dead_txt);
                         nulls[ATT_MSG_STATE - 1] = false;
                         values[ATT_MSG_OWNER - 1] = (Datum) 0;
@@ -1456,17 +1987,18 @@ echoo_db_execute_batch(EchooBatch *batch)
                         nulls[ATT_MSG_GENERATION - 1] = false;
                         values[ATT_MSG_ATTEMPTS - 1] = Int32GetDatum(new_attempts);
                         nulls[ATT_MSG_ATTEMPTS - 1] = false;
-                        values[ATT_MSG_EXHAUSTED - 1] = BoolGetDatum(new_attempts >= attempt_limit);
+                        values[ATT_MSG_EXHAUSTED - 1] = BoolGetDatum(new_exhausted);
                         nulls[ATT_MSG_EXHAUSTED - 1] = false;
-                        values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(err_txt);
+                        values[ATT_MSG_LAST_ERROR - 1] = PointerGetDatum(rej_err_txt);
                         nulls[ATT_MSG_LAST_ERROR - 1] = false;
 
-                        new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-                        ExecStoreHeapTuple(new_tup, upd_slot, true);
-                        update_tuple_and_indexes(msg_rel, msg_rri, estate, &tid, upd_slot, cid, snapshot);
-                        ExecClearTuple(upd_slot);
-                        pfree(dead_txt);
-                        pfree(err_txt);
+                        new_tup = heap_form_tuple(RelationGetDescr(mctx.msg_rel), values, nulls);
+                        ExecStoreHeapTuple(new_tup, msg_upd_slot, true);
+                        update_msg_tuple_and_indexes(&mctx, &tid, msg_upd_slot,
+                                                     msg_id, qctx->queue_id, avail_at,
+                                                     MSG_STATE_DEAD, new_exhausted,
+                                                     cid, snapshot);
+                        ExecClearTuple(msg_upd_slot);
 
                         poison_inspected++;
                         if (poison_inspected >= ECHOO_MAX_POISON_PER_Q)
@@ -1487,8 +2019,6 @@ echoo_db_execute_batch(EchooBatch *batch)
 
                             if (st->stopped || st->remaining_want <= 0)
                                 continue;
-                            /* Allow first message even if > budget only when nothing claimed yet
-                             * and remote_max_bytes check is needed; otherwise respect byte budgets. */
                             if (req->claimed_count > 0)
                             {
                                 if (has_global_bytes_limit && body_size > global_bytes_left)
@@ -1521,21 +2051,24 @@ echoo_db_execute_batch(EchooBatch *batch)
                             Datum values[NATTS_MESSAGES];
                             bool nulls[NATTS_MESSAGES];
                             HeapTuple new_tup;
-                            text *inflight_txt = cstring_to_text_with_len("inflight", 8);
-                            pg_uuid_t *owner_copy = palloc(sizeof(pg_uuid_t));
                             unsigned char *arena_buf = NULL;
                             EchooBatchClaimedMsg out_msg;
 
-                            memcpy(owner_copy->data, req->owner.data, UUID_LEN);
-                            memcpy(values, lock_slot->tts_values, sizeof(values));
-                            memcpy(nulls, lock_slot->tts_isnull, sizeof(nulls));
+                            if (!msg_upd_slot)
+                                msg_upd_slot = MakeSingleTupleTableSlot(RelationGetDescr(mctx.msg_rel),
+                                                                        &TTSOpsHeapTuple);
+                            if (!inflight_txt)
+                                inflight_txt = cstring_to_text_with_len("inflight", 8);
+
+                            memcpy(values, msg_lock_slot->tts_values, sizeof(values));
+                            memcpy(nulls, msg_lock_slot->tts_isnull, sizeof(nulls));
                             values[ATT_MSG_STATE - 1] = PointerGetDatum(inflight_txt);
                             nulls[ATT_MSG_STATE - 1] = false;
                             values[ATT_MSG_AVAILABLE_AT - 1] = TimestampTzGetDatum(lease_until);
                             nulls[ATT_MSG_AVAILABLE_AT - 1] = false;
                             values[ATT_MSG_LEASE_UNTIL - 1] = TimestampTzGetDatum(lease_until);
                             nulls[ATT_MSG_LEASE_UNTIL - 1] = false;
-                            values[ATT_MSG_OWNER - 1] = UUIDPGetDatum(owner_copy);
+                            values[ATT_MSG_OWNER - 1] = UUIDPGetDatum(&req->owner);
                             nulls[ATT_MSG_OWNER - 1] = false;
                             values[ATT_MSG_GENERATION - 1] = Int64GetDatum(new_gen);
                             nulls[ATT_MSG_GENERATION - 1] = false;
@@ -1547,12 +2080,13 @@ echoo_db_execute_batch(EchooBatch *batch)
                             if (new_exhausted)
                                 saw_exhausted_message = true;
 
-                            new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-                            ExecStoreHeapTuple(new_tup, upd_slot, true);
-                            update_tuple_and_indexes(msg_rel, msg_rri, estate, &tid, upd_slot, cid, snapshot);
-                            ExecClearTuple(upd_slot);
-                            pfree(inflight_txt);
-                            pfree(owner_copy);
+                            new_tup = heap_form_tuple(RelationGetDescr(mctx.msg_rel), values, nulls);
+                            ExecStoreHeapTuple(new_tup, msg_upd_slot, true);
+                            update_msg_tuple_and_indexes(&mctx, &tid, msg_upd_slot,
+                                                         msg_id, qctx->queue_id, lease_until,
+                                                         MSG_STATE_INFLIGHT, new_exhausted,
+                                                         cid, snapshot);
+                            ExecClearTuple(msg_upd_slot);
 
                             if (!size_exceeded)
                             {
@@ -1597,13 +2131,20 @@ echoo_db_execute_batch(EchooBatch *batch)
                     }
                 }
 
-                index_endscan(scan);
-
                 /* If scan reached natural EOF (total_want still > 0 and no early stop),
                  * this queue has zero remaining visible backlog, enabling Stage 3 fusion. */
                 if (!stopped_early && total_want > 0)
                     qctx->backlog_drained = true;
             }
+
+            if (vis_scan)
+                index_endscan(vis_scan);
+            if (inflight_txt)
+                pfree(inflight_txt);
+            if (dead_txt)
+                pfree(dead_txt);
+            if (rej_err_txt)
+                pfree(rej_err_txt);
 
             if (do_exhausted_sweep)
             {
@@ -1611,25 +2152,34 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (!any_exhausted_swept)
                     saw_exhausted_message = false;
             }
-
-            ExecDropSingleTupleTableSlot(upd_slot);
-            ExecDropSingleTupleTableSlot(lock_slot);
-            ExecDropSingleTupleTableSlot(scan_slot);
         }
+
+        if (msg_upd_slot)
+            ExecDropSingleTupleTableSlot(msg_upd_slot);
+        if (msg_lock_slot)
+            ExecDropSingleTupleTableSlot(msg_lock_slot);
+        if (msg_scan_slot)
+            ExecDropSingleTupleTableSlot(msg_scan_slot);
 
         /* ---------------- Stage 3: Batch Publish + Publish-and-Claim Fusion ---------------- */
         if (batch->publish_count > 0 && lctx.loaded)
         {
             BulkInsertState bistate = GetBulkInsertState();
             TupleTableSlot *insert_slots[ECHOO_MULTI_INSERT_CHUNK];
+            MsgInsertMeta insert_metas[ECHOO_MULTI_INSERT_CHUNK];
             int n_slots = 0;
+            int slots_alloc = (batch->publish_count < ECHOO_MULTI_INSERT_CHUNK)
+                                  ? batch->publish_count
+                                  : ECHOO_MULTI_INSERT_CHUNK;
             int s_idx;
             text *ready_txt = cstring_to_text_with_len("ready", 5);
             text *inflight_txt = cstring_to_text_with_len("inflight", 8);
+            bytea *reusable_payload = NULL;
+            size_t reusable_payload_cap = 0;
+            TupleDesc msg_tupdesc = RelationGetDescr(mctx.msg_rel);
 
-            for (s_idx = 0; s_idx < ECHOO_MULTI_INSERT_CHUNK; ++s_idx)
-                insert_slots[s_idx] = MakeSingleTupleTableSlot(RelationGetDescr(msg_rel),
-                                                               &TTSOpsHeapTuple);
+            for (s_idx = 0; s_idx < slots_alloc; ++s_idx)
+                insert_slots[s_idx] = MakeSingleTupleTableSlot(msg_tupdesc, &TTSOpsHeapTuple);
 
             now = GetCurrentTimestamp();
 
@@ -1641,11 +2191,12 @@ echoo_db_execute_batch(EchooBatch *batch)
                 int64 cur_lim_cnt, cur_lim_bytes, cur_q_cnt, cur_q_bytes;
                 int64 msg_id;
                 int fused_req = -1;
-                bytea *payload;
                 Datum values[NATTS_MESSAGES];
                 bool nulls[NATTS_MESSAGES];
                 HeapTuple new_tup;
-                pg_uuid_t *owner_copy = NULL;
+                TimestampTz row_avail_at;
+                MsgIdxStateKind row_state;
+                bool row_exhausted;
 
                 p->accepted = false;
                 p->id = 0;
@@ -1701,14 +2252,22 @@ echoo_db_execute_batch(EchooBatch *batch)
 
                 msg_id = nextval_internal(oid_cache.messages_id_seq, false);
 
-                payload = palloc(VARHDRSZ + p->size);
-                SET_VARSIZE(payload, VARHDRSZ + p->size);
-                memcpy(VARDATA(payload), p->body, p->size);
+                if (VARHDRSZ + p->size > reusable_payload_cap)
+                {
+                    size_t new_cap = reusable_payload_cap ? reusable_payload_cap * 2 : 4096;
+                    while (new_cap < VARHDRSZ + p->size)
+                        new_cap *= 2;
+                    reusable_payload = reusable_payload ? repalloc(reusable_payload, new_cap)
+                                                        : palloc(new_cap);
+                    reusable_payload_cap = new_cap;
+                }
+                SET_VARSIZE(reusable_payload, VARHDRSZ + p->size);
+                memcpy(VARDATA(reusable_payload), p->body, p->size);
 
                 memset(nulls, 0, sizeof(nulls));
                 values[ATT_MSG_ID - 1] = Int64GetDatum(msg_id);
                 values[ATT_MSG_QUEUE_ID - 1] = Int64GetDatum(qctx->queue_id);
-                values[ATT_MSG_BODY - 1] = PointerGetDatum(payload);
+                values[ATT_MSG_BODY - 1] = PointerGetDatum(reusable_payload);
                 values[ATT_MSG_CREATED_AT - 1] = TimestampTzGetDatum(now);
                 values[ATT_MSG_ATTEMPT_LIMIT - 1] = Int32GetDatum(qctx->max_attempts);
                 values[ATT_MSG_LAST_ERROR - 1] = (Datum) 0;
@@ -1722,16 +2281,17 @@ echoo_db_execute_batch(EchooBatch *batch)
                     bool exhausted = (1 >= qctx->max_attempts);
                     EchooBatchClaimedMsg out_msg;
 
-                    owner_copy = palloc(sizeof(pg_uuid_t));
-                    memcpy(owner_copy->data, req->owner.data, UUID_LEN);
-
                     values[ATT_MSG_STATE - 1] = PointerGetDatum(inflight_txt);
                     values[ATT_MSG_AVAILABLE_AT - 1] = TimestampTzGetDatum(lease_until);
                     values[ATT_MSG_LEASE_UNTIL - 1] = TimestampTzGetDatum(lease_until);
-                    values[ATT_MSG_OWNER - 1] = UUIDPGetDatum(owner_copy);
+                    values[ATT_MSG_OWNER - 1] = UUIDPGetDatum(&req->owner);
                     values[ATT_MSG_GENERATION - 1] = Int64GetDatum(1);
                     values[ATT_MSG_ATTEMPTS - 1] = Int32GetDatum(1);
                     values[ATT_MSG_EXHAUSTED - 1] = BoolGetDatum(exhausted);
+
+                    row_avail_at = lease_until;
+                    row_state = MSG_STATE_INFLIGHT;
+                    row_exhausted = exhausted;
 
                     if (exhausted)
                         saw_exhausted_message = true;
@@ -1763,6 +2323,10 @@ echoo_db_execute_batch(EchooBatch *batch)
                 }
                 else
                 {
+                    /* Storing a ready row creates backlog; preserve strict FIFO by
+                     * disabling fusion for any subsequent publish on this queue. */
+                    qctx->backlog_drained = false;
+
                     values[ATT_MSG_STATE - 1] = PointerGetDatum(ready_txt);
                     values[ATT_MSG_AVAILABLE_AT - 1] = TimestampTzGetDatum(now);
                     values[ATT_MSG_LEASE_UNTIL - 1] = (Datum) 0;
@@ -1772,6 +2336,10 @@ echoo_db_execute_batch(EchooBatch *batch)
                     values[ATT_MSG_GENERATION - 1] = Int64GetDatum(0);
                     values[ATT_MSG_ATTEMPTS - 1] = Int32GetDatum(0);
                     values[ATT_MSG_EXHAUSTED - 1] = BoolGetDatum(false);
+
+                    row_avail_at = now;
+                    row_state = MSG_STATE_READY;
+                    row_exhausted = false;
 
                     p->accepted = true;
                     p->id = msg_id;
@@ -1784,15 +2352,18 @@ echoo_db_execute_batch(EchooBatch *batch)
                 qctx->delta_count += 1;
                 qctx->delta_bytes += (int64) p->size;
 
-                new_tup = heap_form_tuple(RelationGetDescr(msg_rel), values, nulls);
-                pfree(payload);
-                if (owner_copy)
-                    pfree(owner_copy);
+                new_tup = heap_form_tuple(msg_tupdesc, values, nulls);
 
+                insert_metas[n_slots].id = msg_id;
+                insert_metas[n_slots].queue_id = qctx->queue_id;
+                insert_metas[n_slots].available_at = row_avail_at;
+                insert_metas[n_slots].state = row_state;
+                insert_metas[n_slots].exhausted = row_exhausted;
                 ExecStoreHeapTuple(new_tup, insert_slots[n_slots++], true);
-                if (n_slots == ECHOO_MULTI_INSERT_CHUNK)
+
+                if (n_slots == slots_alloc)
                 {
-                    flush_multi_insert(msg_rel, msg_rri, estate, insert_slots,
+                    flush_multi_insert(&mctx, insert_slots, insert_metas,
                                        n_slots, cid, bistate);
                     n_slots = 0;
                 }
@@ -1800,13 +2371,15 @@ echoo_db_execute_batch(EchooBatch *batch)
 
             if (n_slots > 0)
             {
-                flush_multi_insert(msg_rel, msg_rri, estate, insert_slots,
+                flush_multi_insert(&mctx, insert_slots, insert_metas,
                                    n_slots, cid, bistate);
             }
 
-            for (s_idx = 0; s_idx < ECHOO_MULTI_INSERT_CHUNK; ++s_idx)
+            for (s_idx = 0; s_idx < slots_alloc; ++s_idx)
                 ExecDropSingleTupleTableSlot(insert_slots[s_idx]);
             FreeBulkInsertState(bistate);
+            if (reusable_payload)
+                pfree(reusable_payload);
             pfree(ready_txt);
             pfree(inflight_txt);
         }
@@ -1831,8 +2404,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         /* ---------------- Stage 4: Coalesced HOT Counter Updates ---------------- */
         if (need_quota_locks)
         {
-            TupleTableSlot *q_slot = MakeSingleTupleTableSlot(RelationGetDescr(queues_rel),
-                                                              &TTSOpsHeapTuple);
+            TupleTableSlot *q_slot = NULL;
             for (q = 0; q < queue_count; ++q)
             {
                 BatchQueueCtx *qctx = &queues[q];
@@ -1842,6 +2414,10 @@ echoo_db_execute_batch(EchooBatch *batch)
                     bool repl_isnull[NATTS_QUEUES];
                     bool do_replace[NATTS_QUEUES];
                     HeapTuple new_qtup;
+
+                    if (!q_slot)
+                        q_slot = MakeSingleTupleTableSlot(RelationGetDescr(queues_rel),
+                                                          &TTSOpsHeapTuple);
 
                     memset(do_replace, 0, sizeof(do_replace));
                     memset(repl_isnull, 0, sizeof(repl_isnull));
@@ -1856,12 +2432,13 @@ echoo_db_execute_batch(EchooBatch *batch)
                                                  RelationGetDescr(queues_rel),
                                                  repl_val, repl_isnull, do_replace);
                     ExecStoreHeapTuple(new_qtup, q_slot, true);
-                    update_tuple_and_indexes(queues_rel, queues_rri, estate,
-                                             &qctx->tid, q_slot, cid, snapshot);
+                    update_quota_tuple_lazy(queues_rel, &queues_rri, &estate, 2,
+                                            &qctx->tid, q_slot, cid, snapshot);
                     ExecClearTuple(q_slot);
                 }
             }
-            ExecDropSingleTupleTableSlot(q_slot);
+            if (q_slot)
+                ExecDropSingleTupleTableSlot(q_slot);
 
             if (lctx.loaded && (lctx.delta_count != 0 || lctx.delta_bytes != 0))
             {
@@ -1885,8 +2462,8 @@ echoo_db_execute_batch(EchooBatch *batch)
                                              RelationGetDescr(limits_rel),
                                              repl_val, repl_isnull, do_replace);
                 ExecStoreHeapTuple(new_ltup, l_slot, true);
-                update_tuple_and_indexes(limits_rel, limits_rri, estate,
-                                         &lctx.tid, l_slot, cid, snapshot);
+                update_quota_tuple_lazy(limits_rel, &limits_rri, &estate, 3,
+                                        &lctx.tid, l_slot, cid, snapshot);
                 ExecClearTuple(l_slot);
                 ExecDropSingleTupleTableSlot(l_slot);
             }
@@ -1898,23 +2475,37 @@ echoo_db_execute_batch(EchooBatch *batch)
             elog(ERROR, "echoo_pgmq: test-injected failure before settlement commit");
 #endif
 
-        ExecCloseIndices(msg_rri);
+        if (mctx.dead_ii)
+            index_insert_cleanup(mctx.dead_rel, mctx.dead_ii);
+        if (mctx.exhausted_ii)
+            index_insert_cleanup(mctx.exhausted_rel, mctx.exhausted_ii);
+        if (mctx.visible_ii)
+            index_insert_cleanup(mctx.visible_rel, mctx.visible_ii);
+        if (mctx.pkey_ii)
+            index_insert_cleanup(mctx.pkey_rel, mctx.pkey_ii);
+
+        if (mctx.fallback_rri)
+            ExecCloseIndices(mctx.fallback_rri);
         if (queues_rri)
             ExecCloseIndices(queues_rri);
         if (limits_rri)
             ExecCloseIndices(limits_rri);
-        FreeExecutorState(estate);
+        if (estate)
+            FreeExecutorState(estate);
 
-        if (msg_exhausted_idx)
-            index_close(msg_exhausted_idx, NoLock);
-        if (msg_visible_idx)
-            index_close(msg_visible_idx, NoLock);
-        index_close(msg_pkey, NoLock);
-        table_close(msg_rel, NoLock);
+        if (mctx.dead_rel)
+            index_close(mctx.dead_rel, NoLock);
+        if (mctx.exhausted_rel)
+            index_close(mctx.exhausted_rel, NoLock);
+        if (mctx.visible_rel)
+            index_close(mctx.visible_rel, NoLock);
+        index_close(mctx.pkey_rel, NoLock);
+        table_close(mctx.msg_rel, NoLock);
         index_close(acl_pkey, NoLock);
         table_close(acl_rel, NoLock);
         index_close(queues_name_key, NoLock);
-        index_close(queues_pkey, NoLock);
+        if (queues_pkey)
+            index_close(queues_pkey, NoLock);
         table_close(queues_rel, NoLock);
         if (limits_pkey)
             index_close(limits_pkey, NoLock);
