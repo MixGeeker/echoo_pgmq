@@ -72,12 +72,15 @@ class ReleaseTests(unittest.TestCase):
                   'distribution_version':'0.1.3','native_build_version':'0.1.3',
                   'sql_default_version':'0.1.0','extensionVersion':'0.1.0',
                   'sql_available_versions':['0.1.0','0.1.1','0.1.2'],
-                  'expected_tests_per_phase':{'16':52,'17':52,'18':60},
+                  'expected_tests_per_phase':{'18':60},
                   'user_reported_testing':'not yet performed for v0.1.3',
-                  'artifacts':[{'id':i,'name':str(i)} for i in range(18)]}
+                  'artifacts':[{'id':i,'name':str(i)} for i in range(6)]}
         r.validate_config(config)
+        # PostgreSQL 18+ only: one major on each of the three platforms.
         for field,value in [('native_build_version','0.1.2'),
-                            ('sql_available_versions',['0.1.0','0.1.1','0.1.2','0.1.3'])]:
+                            ('sql_available_versions',['0.1.0','0.1.1','0.1.2','0.1.3']),
+                            ('expected_tests_per_phase',{'16':52,'17':52,'18':60}),
+                            ('artifacts',[{'id':i,'name':str(i)} for i in range(18)])]:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 r.validate_config(dict(config, **{field:value}))
 

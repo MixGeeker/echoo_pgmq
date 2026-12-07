@@ -38,7 +38,7 @@ PG18隔离测试修订包已到`preview-20260930.2`，扩展SQL仍0.1.0、原450
 
 ## 最短验证路径
 
-在安装了 PostgreSQL 18（主要目标）及16/17 开发文件、CMake、OpenSSL 和编译器的非 root 开发环境中：
+在安装了 PostgreSQL 18 开发文件（v0.1.3 起只支持 PostgreSQL 18 及以上，PG19 为预览）、CMake、OpenSSL 和编译器的非 root 开发环境中：
 
 ```sh
 python scripts/fetch_dependency.py proton /tmp/echoo-proton-src

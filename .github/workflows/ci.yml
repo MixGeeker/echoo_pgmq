@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ['18', '16', '17']
+        pg: ['18']
         arch: ['x64', 'arm64']
     env:
       ARTIFACT_PREFIX: linux${{ matrix.arch == 'arm64' && '-arm64' || '' }}-pg${{ matrix.pg }}
@@ -133,7 +133,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        pg: ['18', '16', '17']
+        pg: ['18']
     defaults:
       run:
         shell: pwsh

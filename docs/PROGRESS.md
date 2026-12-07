@@ -106,7 +106,7 @@ P1计时扰动对照中B的确认/收件E2E p99低0.236/0.254ms、worker CPU/实
 
 ## 当前代码与主目标
 
-PostgreSQL **18** 为主支持/验收版本，Linux和原生Windows都必须通过；PG16/17为补充。部署为PG原生扩展及受管理后台worker直接提供AMQP1.0，不需要外部broker、sidecar或Docker。
+PostgreSQL **18** 为主支持/验收版本，Linux和原生Windows都必须通过；v0.1.3起只支持PostgreSQL 18及以上（PG16/17仅见于v0.1.2及更早的历史记录）。部署为PG原生扩展及受管理后台worker直接提供AMQP1.0，不需要外部broker、sidecar或Docker。
 
 历史普通兼容基线为**37fc015**；本轮A为**22a5ccc**，二者运行时源码相同、完整Git tree不同：已撤回472e626的提交后唤醒实验，src/include/SQL/CMake/control共9个远端blob与此前96c18db/a501852完全相同。撤回因尚无稳定收益证据，不能解释为已经证明代码导致退化。两次固定预算实验、已舍弃方案和不利结果全部保留。
 
