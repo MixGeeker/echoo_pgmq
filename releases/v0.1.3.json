@@ -2,9 +2,9 @@
   "repository": "MixGeeker/echoo_pgmq",
   "repository_id": 1396779236,
   "tag": "v0.1.3",
-  "source_sha": "2e1e10aff0962975e94db33e908b93cf72276632",
-  "source_tree": "012c91f9d85c278bf4619150d64023b2696feb97",
-  "ci_run_id": 47870707071,
+  "source_sha": "0d90e5cb99f33e4acd86a8a44e08017e52416181",
+  "source_tree": "fbe751ae52a582a77b5571a87e4258fed3b66149",
+  "ci_run_id": 47884899345,
   "ci_run_attempt": 1,
   "distribution_version": "0.1.3",
   "native_build_version": "0.1.3",
@@ -21,119 +21,45 @@
     "proton-NOTICE.txt": "e8a5271d59b904ebaf29f61fe6fdf5c8a38046f3c57d893fd460c33e15606d8a"
   },
   "expected_tests_per_phase": {
-    "16": 52,
-    "17": 52,
     "18": 60
   },
   "user_reported_testing": "not yet performed for v0.1.3",
   "artifacts": [
     {
-      "id": 16082537454,
-      "name": "linux-arm64-pg16-candidate",
-      "size_in_bytes": 5999650,
-      "digest": "sha256:0c617eb98e0595c09f9dec04bc6c79cc03737b03ac48a7bc811a4e8370265ded"
-    },
-    {
-      "id": 16082344818,
-      "name": "linux-arm64-pg16-evidence",
-      "size_in_bytes": 10607,
-      "digest": "sha256:5301cfed1e951e9ab0601c54274bcf63bb3de45e6a29ec63a9520788369f9619"
-    },
-    {
-      "id": 16083350760,
-      "name": "linux-arm64-pg17-candidate",
-      "size_in_bytes": 6001949,
-      "digest": "sha256:435dc090ecd95ff02848aaf6b3e220e3e2676341f6e364f7fb82476dee036e31"
-    },
-    {
-      "id": 16082737798,
-      "name": "linux-arm64-pg17-evidence",
-      "size_in_bytes": 10561,
-      "digest": "sha256:0a11f27eb3d533821cd95bd6d95796c0699e2092c3fdf3103057104d6958c0fe"
-    },
-    {
-      "id": 16082464562,
+      "id": 16089896380,
       "name": "linux-arm64-pg18-candidate",
-      "size_in_bytes": 6004002,
-      "digest": "sha256:391cccde8a1912329b592df97dc76ed4ce79f2dd20a05f759d120734747adb43"
+      "size_in_bytes": 6088389,
+      "digest": "sha256:6867111f8a161c23b0221438cc9bc4d3bda9a2790769435898008064aefa798f"
     },
     {
-      "id": 16081204787,
+      "id": 16089436316,
       "name": "linux-arm64-pg18-evidence",
-      "size_in_bytes": 13700,
-      "digest": "sha256:e1d5118df7eff89b41b0c5fefd381d1ca47494598f2ab926beb75fd6fabed762"
+      "size_in_bytes": 13702,
+      "digest": "sha256:9c90d34eca2e5b175f141abd4b03e297b6ac4b6c8d0b6b7f2ecd7842d5ea55b7"
     },
     {
-      "id": 16083475529,
-      "name": "linux-pg16-candidate",
-      "size_in_bytes": 6082795,
-      "digest": "sha256:83b2e4a5a0b76ad6d26f944000c45e3ab9f5d79b0e91ac9735da6d09594e1a34"
-    },
-    {
-      "id": 16083815097,
-      "name": "linux-pg16-evidence",
-      "size_in_bytes": 10530,
-      "digest": "sha256:61d8a8757aa02b4ca964a12bfc8b1b6b0ad6f0590f63db64c5d0e74658ef5e74"
-    },
-    {
-      "id": 16081034941,
-      "name": "linux-pg17-candidate",
-      "size_in_bytes": 6085553,
-      "digest": "sha256:8757fbef180b8e0e3e67e3a6c46362daf107727f794ee3ff772c0a2d44aeaf80"
-    },
-    {
-      "id": 16081943586,
-      "name": "linux-pg17-evidence",
-      "size_in_bytes": 10535,
-      "digest": "sha256:67203f6bd71d7974d1f22a283060fc3db05644918c508b3d3cf03096f060f3df"
-    },
-    {
-      "id": 16082863815,
+      "id": 16088864997,
       "name": "linux-pg18-candidate",
-      "size_in_bytes": 6087448,
-      "digest": "sha256:2e55b2b714044b55f108efd857ac6f9797dd586bbf7ab3ddd07afc33ab223a95"
+      "size_in_bytes": 6174713,
+      "digest": "sha256:b8e33d59c1cd7771d96d7666c5b920302da357feefafe81b774ce3528b51039c"
     },
     {
-      "id": 16082253563,
+      "id": 16088733477,
       "name": "linux-pg18-evidence",
-      "size_in_bytes": 13653,
-      "digest": "sha256:3f87289b55dc97d4748c7a6ec19dac7cb26e0c896695e06df64575b7cad1bf5b"
+      "size_in_bytes": 13639,
+      "digest": "sha256:f9411088c726978437e942b292971e9ee0c77d208b15878e8a267132139ccbcc"
     },
     {
-      "id": 16084015159,
-      "name": "native-windows-server2022-pg16-candidate",
-      "size_in_bytes": 785509,
-      "digest": "sha256:7fa3185556fcbd11e951310abba724f78a0e2c76c901efd18923ab94dde4c972"
-    },
-    {
-      "id": 16083586603,
-      "name": "native-windows-server2022-pg16-evidence",
-      "size_in_bytes": 10732,
-      "digest": "sha256:7e01f13166654088589636a7ded86b10c32a561b0e16a2f6fb8e2cf2777fb284"
-    },
-    {
-      "id": 16082628616,
-      "name": "native-windows-server2022-pg17-candidate",
-      "size_in_bytes": 785407,
-      "digest": "sha256:874643a28e67620f22435a11c51070529873e9fd0e24de811d741f382fc09cf0"
-    },
-    {
-      "id": 16083117209,
-      "name": "native-windows-server2022-pg17-evidence",
-      "size_in_bytes": 10735,
-      "digest": "sha256:94ca12b5b9296ae2af6d242dc204d0213a6b09ff6017fa417616a8dbea74e376"
-    },
-    {
-      "id": 16083167927,
+      "id": 16090490192,
       "name": "native-windows-server2022-pg18-candidate",
-      "size_in_bytes": 785488,
-      "digest": "sha256:8341e58dcd165025d942b44a6aa8ddc028299570ffcc7aad7dbc73f1d336e287"
+      "size_in_bytes": 809564,
+      "digest": "sha256:019e46e30f76b737a519a353a1b023f53489e9516b5fd183fad35237c1bd4d57"
     },
     {
-      "id": 16084015255,
+      "id": 16089427968,
       "name": "native-windows-server2022-pg18-evidence",
-      "size_in_bytes": 13835,
-      "digest": "sha256:c6a5183c3bfda54c627b9fc39ff59406ba670e8c20492c34f4284c5d3caef52c"
+      "size_in_bytes": 13873,
+      "digest": "sha256:9c85ff4c4f0e219e3bb1c1f0f6a32f19d92004c43d5b1797b87e004d0c60a228"
     }
   ]
 }
