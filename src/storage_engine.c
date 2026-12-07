@@ -1027,6 +1027,11 @@ echoo_db_execute_batch(EchooBatch *batch)
         size_t global_bytes_left = batch->global_bytes_budget;
 
         int i, q;
+        /* Fixed for the whole transaction; local copies also let static
+         * analysis correlate the per-item arrays with their counts. */
+        const int n_publish = batch->publish_count;
+        const int n_settle = batch->settle_count;
+        const int n_claim = batch->claim_req_count;
 
         memset(&lctx, 0, sizeof(lctx));
 
@@ -1047,11 +1052,11 @@ echoo_db_execute_batch(EchooBatch *batch)
         now = GetCurrentTimestamp();
 
         /* Determine whether any operation modifies retained capacity. */
-        if (batch->publish_count > 0)
+        if (n_publish > 0)
             need_quota_locks = true;
         else
         {
-            for (i = 0; i < batch->settle_count; ++i)
+            for (i = 0; i < n_settle; ++i)
             {
                 if (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED)
                 {
@@ -1062,11 +1067,11 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Collect unique queues and (queue, identity) ACL pairs across batch. */
-        if (batch->settle_count > 0)
+        if (n_settle > 0)
         {
-            settle_q_idx = palloc((size_t) batch->settle_count * sizeof(int));
-            settle_acl_idx = palloc((size_t) batch->settle_count * sizeof(int));
-            for (i = 0; i < batch->settle_count; ++i)
+            settle_q_idx = palloc((size_t) n_settle * sizeof(int));
+            settle_acl_idx = palloc((size_t) n_settle * sizeof(int));
+            for (i = 0; i < n_settle; ++i)
             {
                 bool q_lock = (batch->settles[i].outcome == ECHOO_OUTCOME_ACCEPTED);
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
@@ -1077,10 +1082,10 @@ echoo_db_execute_batch(EchooBatch *batch)
             }
         }
 
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            claim_states = palloc0((size_t) batch->claim_req_count * sizeof(*claim_states));
-            for (i = 0; i < batch->claim_req_count; ++i)
+            claim_states = palloc0((size_t) n_claim * sizeof(*claim_states));
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
@@ -1095,11 +1100,11 @@ echoo_db_execute_batch(EchooBatch *batch)
             }
         }
 
-        if (batch->publish_count > 0)
+        if (n_publish > 0)
         {
-            pub_q_idx = palloc((size_t) batch->publish_count * sizeof(int));
-            pub_acl_idx = palloc((size_t) batch->publish_count * sizeof(int));
-            for (i = 0; i < batch->publish_count; ++i)
+            pub_q_idx = palloc((size_t) n_publish * sizeof(int));
+            pub_acl_idx = palloc((size_t) n_publish * sizeof(int));
+            for (i = 0; i < n_publish; ++i)
             {
                 int qi = find_or_add_queue(&queues, &queue_count, &queue_cap,
                                            batch->publishes[i].queue, true);
@@ -1110,7 +1115,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Attach claim request indices per queue for O(1) dispatch/fusion. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
             int *filled = palloc0((size_t) queue_count * sizeof(int));
             for (q = 0; q < queue_count; ++q)
@@ -1118,7 +1123,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                 if (queues[q].claim_count > 0)
                     queues[q].claim_indices = palloc((size_t) queues[q].claim_count * sizeof(int));
             }
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 int qi = claim_states[i].q_idx;
                 queues[qi].claim_indices[filled[qi]++] = i;
@@ -1146,7 +1151,7 @@ echoo_db_execute_batch(EchooBatch *batch)
          * SHARE MODE blocks publish/claim/settle identically to SQL. */
         msg_rel = table_open(oid_cache.messages_rel, RowExclusiveLock);
         msg_pkey = index_open(oid_cache.messages_pkey, AccessShareLock);
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
             msg_visible_idx = index_open(oid_cache.messages_visible_idx, AccessShareLock);
             msg_exhausted_idx = index_open(oid_cache.messages_exhausted_idx, AccessShareLock);
@@ -1210,7 +1215,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* ---------------- Stage 1: Batch Settle ---------------- */
-        if (batch->settle_count > 0)
+        if (n_settle > 0)
         {
             TupleTableSlot *scan_slot = table_slot_create(msg_rel, NULL);
             TupleTableSlot *lock_slot = table_slot_create(msg_rel, NULL);
@@ -1218,7 +1223,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                                                                 &TTSOpsHeapTuple);
             IndexScanDesc scan = ECHOO_INDEX_BEGINSCAN(msg_rel, msg_pkey, snapshot, 1);
 
-            for (i = 0; i < batch->settle_count; ++i)
+            for (i = 0; i < n_settle; ++i)
             {
                 EchooBatchSettle *s = &batch->settles[i];
                 BatchQueueCtx *qctx = &queues[settle_q_idx[i]];
@@ -1365,7 +1370,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                     /* Immediately release the consumer's inflight slot for Stage 2/3. */
                     if (claim_states)
                     {
-                        if (s->claim_req_idx >= 0 && s->claim_req_idx < batch->claim_req_count)
+                        if (s->claim_req_idx >= 0 && s->claim_req_idx < n_claim)
                         {
                             if (claim_states[s->claim_req_idx].effective_inflight > 0)
                                 claim_states[s->claim_req_idx].effective_inflight--;
@@ -1373,7 +1378,7 @@ echoo_db_execute_batch(EchooBatch *batch)
                         else
                         {
                             int r;
-                            for (r = 0; r < batch->claim_req_count; ++r)
+                            for (r = 0; r < n_claim; ++r)
                             {
                                 if (memcmp(batch->claims[r].owner.data, s->owner.data, UUID_LEN) == 0)
                                 {
@@ -1402,9 +1407,9 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Compute final per-claim-request capacities after Stage 1 freed slots. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 BatchClaimState *st = &claim_states[i];
@@ -1435,7 +1440,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* ---------------- Stage 2: Batch Claim (Backlog FIFO Priority) ---------------- */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
             TupleTableSlot *scan_slot = table_slot_create(msg_rel, NULL);
             TupleTableSlot *lock_slot = table_slot_create(msg_rel, NULL);
@@ -1715,7 +1720,7 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* ---------------- Stage 3: Batch Publish + Publish-and-Claim Fusion ---------------- */
-        if (batch->publish_count > 0 && lctx.loaded)
+        if (n_publish > 0 && lctx.loaded)
         {
             BulkInsertState bistate = GetBulkInsertState();
             TupleTableSlot *insert_slots[ECHOO_MULTI_INSERT_CHUNK];
@@ -1730,7 +1735,7 @@ echoo_db_execute_batch(EchooBatch *batch)
 
             now = GetCurrentTimestamp();
 
-            for (i = 0; i < batch->publish_count; ++i)
+            for (i = 0; i < n_publish; ++i)
             {
                 EchooBatchPublish *p = &batch->publishes[i];
                 BatchQueueCtx *qctx = &queues[pub_q_idx[i]];
@@ -1909,9 +1914,9 @@ echoo_db_execute_batch(EchooBatch *batch)
         }
 
         /* Finalize hit_empty flags for consumer links after Stage 2 + Stage 3. */
-        if (batch->claim_req_count > 0)
+        if (n_claim > 0)
         {
-            for (i = 0; i < batch->claim_req_count; ++i)
+            for (i = 0; i < n_claim; ++i)
             {
                 EchooBatchClaimReq *req = &batch->claims[i];
                 BatchClaimState *st = &claim_states[i];
@@ -1991,7 +1996,7 @@ echoo_db_execute_batch(EchooBatch *batch)
 
         /* ---------------- Stage 5: Fault Hook & Synchronous Commit ---------------- */
 #ifdef ECHOO_ENABLE_TEST_HOOKS
-        if (batch->settle_count > 0 && echoo_test_fail_settle_before_commit)
+        if (n_settle > 0 && echoo_test_fail_settle_before_commit)
             elog(ERROR, "echoo_pgmq: test-injected failure before settlement commit");
 #endif
 
